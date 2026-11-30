@@ -6,23 +6,201 @@ LedgerPilot is a public portfolio project for Mounir, a Java/Spring developer (~
 
 A deterministic scanner finds breaks. The model writes the explanation a reviewer reads. The API posts a correction only after a human approves that finding, and only for the scanner's delta.
 
-The ledger API skeleton boots: Spring Boot 3 on Java 21, Flyway schema, Postgres 16, and Kafka (KRaft). It does not post transactions yet. The build schedule is in [docs/PLAN.md](docs/PLAN.md).
+The ledger API posts a balanced transaction and replays the same idempotency key. Spring Boot 3 on Java 21, Flyway schema, Postgres 16, and Kafka (KRaft). The API does not publish to Kafka yet. The build schedule is in [docs/PLAN.md](docs/PLAN.md).
 
-## Run the skeleton
+## Run
 
 From a clean checkout:
 
 ```bash
-docker compose up --build
+docker compose up --build -d --wait
 ```
 
 Then:
 
 ```bash
-curl -s http://localhost:8080/actuator/health/readiness
+curl -sS http://localhost:8080/actuator/health/readiness
 ```
 
-A ready payload means Flyway has migrated Postgres. Local demo credentials are user `ledger`, password `ledger`, database `ledgerpilot` on port 5432. Kafka listens on `localhost:9092`. The API does not publish yet. The weekend outbox task is what connects it to Kafka.
+```json
+{"status":"UP"}
+```
+
+A ready payload means Flyway has migrated Postgres. Local demo credentials are user `ledger`, password `ledger`, database `ledgerpilot` on port 5432. Kafka listens on `localhost:9092`. The API does not publish to Kafka yet.
+
+Both balances start at zero:
+
+```bash
+curl -sS http://localhost:8080/accounts/1100/balance
+curl -sS http://localhost:8080/accounts/4000/balance
+```
+
+```json
+{"accountCode":"1100","debitMinor":0,"creditMinor":0}
+```
+
+```json
+{"accountCode":"4000","debitMinor":0,"creditMinor":0}
+```
+
+Save the invoice, then post that file. `Content-Type` is `application/json` and the idempotency key is `inv-1042`.
+
+```bash
+cat > inv-1042.json << 'EOF'
+{
+  "externalRef": "INV-1042",
+  "description": "Invoice 1042",
+  "occurredAt": "2026-11-24T08:00:00Z",
+  "postings": [
+    { "accountCode": "1100", "side": "DEBIT", "amountMinor": 150000, "currency": "USD" },
+    { "accountCode": "4000", "side": "CREDIT", "amountMinor": 150000, "currency": "USD" }
+  ]
+}
+EOF
+
+curl -sS -o inv-1042.post.json -w '%{http_code}\n' \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: inv-1042' \
+  --data-binary @inv-1042.json \
+  http://localhost:8080/transactions
+```
+
+`201`. The response has no description. This is the body that post returned:
+
+```json
+{"postings": [{"side": "DEBIT", "currency": "USD", "accountCode": "1100", "amountMinor": 150000}, {"side": "CREDIT", "currency": "USD", "accountCode": "4000", "amountMinor": 150000}], "occurredAt": "2026-11-24T08:00:00Z", "externalRef": "INV-1042", "transactionId": "5bc7823c-3a30-4e33-9c94-916da038fa60"}
+```
+
+Replay the same file and the same key, then compare the raw response bytes:
+
+```bash
+curl -sS -o inv-1042.replay.json -w '%{http_code}\n' \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: inv-1042' \
+  --data-binary @inv-1042.json \
+  http://localhost:8080/transactions
+
+cmp inv-1042.post.json inv-1042.replay.json && echo 'replay body matches'
+```
+
+```text
+201
+replay body matches
+```
+
+`transactionId` is chosen by the database, so a later empty database prints a different id. `cmp` is the check that the replay matches the post.
+
+A changed description under the same key:
+
+```bash
+cat > inv-1042-rewritten.json << 'EOF'
+{
+  "externalRef": "INV-1042",
+  "description": "Invoice 1042 revised",
+  "occurredAt": "2026-11-24T08:00:00Z",
+  "postings": [
+    { "accountCode": "1100", "side": "DEBIT", "amountMinor": 150000, "currency": "USD" },
+    { "accountCode": "4000", "side": "CREDIT", "amountMinor": 150000, "currency": "USD" }
+  ]
+}
+EOF
+
+curl -sS -w '\n%{http_code}\n' \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: inv-1042' \
+  --data-binary @inv-1042-rewritten.json \
+  http://localhost:8080/transactions
+```
+
+```text
+{"code":"IDEMPOTENCY_CONFLICT","message":"idempotency key reused with a different request"}
+409
+```
+
+A new key, with the credit at 140000:
+
+```bash
+cat > inv-1042-unbalanced.json << 'EOF'
+{
+  "externalRef": "INV-1042",
+  "description": "Invoice 1042",
+  "occurredAt": "2026-11-24T08:00:00Z",
+  "postings": [
+    { "accountCode": "1100", "side": "DEBIT", "amountMinor": 150000, "currency": "USD" },
+    { "accountCode": "4000", "side": "CREDIT", "amountMinor": 140000, "currency": "USD" }
+  ]
+}
+EOF
+
+curl -sS -w '\n%{http_code}\n' \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: inv-1042-unbalanced' \
+  --data-binary @inv-1042-unbalanced.json \
+  http://localhost:8080/transactions
+```
+
+```text
+{"code":"UNBALANCED","message":"debits must equal credits"}
+422
+```
+
+A reused key with a different body is 409 even if that body would be 422; a 422 does not consume the key.
+
+A decimal amount, on a new key:
+
+```bash
+cat > inv-1042-decimal.json << 'EOF'
+{
+  "externalRef": "INV-1042",
+  "description": "Invoice 1042",
+  "occurredAt": "2026-11-24T08:00:00Z",
+  "postings": [
+    { "accountCode": "1100", "side": "DEBIT", "amountMinor": 150000.50, "currency": "USD" },
+    { "accountCode": "4000", "side": "CREDIT", "amountMinor": 150000.50, "currency": "USD" }
+  ]
+}
+EOF
+
+curl -sS -w '\n%{http_code}\n' \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: inv-1042-decimal' \
+  --data-binary @inv-1042-decimal.json \
+  http://localhost:8080/transactions
+```
+
+```text
+{"code":"MALFORMED_REQUEST","message":"malformed transaction request"}
+400
+```
+
+Balances after the successful post:
+
+```bash
+curl -sS http://localhost:8080/accounts/1100/balance
+curl -sS http://localhost:8080/accounts/4000/balance
+```
+
+```json
+{"accountCode":"1100","debitMinor":150000,"creditMinor":0}
+```
+
+```json
+{"accountCode":"4000","debitMinor":0,"creditMinor":150000}
+```
+
+```bash
+docker compose exec -T postgres psql -U ledger -d ledgerpilot -c \
+  "SELECT (SELECT count(*) FROM transaction) AS transactions, (SELECT count(*) FROM posting) AS postings, (SELECT count(*) FROM idempotency_record) AS idempotency_records, (SELECT count(*) FROM outbox) AS outbox;"
+```
+
+```text
+ transactions | postings | idempotency_records | outbox 
+--------------+----------+---------------------+--------
+            1 |        2 |                   1 |      0
+(1 row)
+```
+
+The `inv-1042*.json` files are scratch in the current directory.
 
 ```bash
 docker compose down
@@ -32,7 +210,7 @@ docker compose down
 
 | When | What is public |
 | --- | --- |
-| Week of Nov 24, 2026 | Skeleton boots (Compose, schema, health). Posting API targeted for Fri Nov 27. |
+| Week of Nov 24, 2026 | Compose, schema, health, and the posting API (201, replay, 409, 422). |
 | Week of Dec 1 | Reconciliation agent, 10 seeded bugs, local evals. |
 | Week of Dec 8 | Guardrail evals in GitHub Actions, Bedrock, a small AWS deploy, a one-page approval UI. |
 | Week of Dec 15 | Demo video and this pilot plan filled in with measured results. |
