@@ -1,12 +1,252 @@
 # LedgerPilot
 
-I deploy AI agents into messy financial and enterprise systems, with evals and guardrails.
+An AI reconciliation agent for a double-entry ledger, with evals and guardrails.
 
-LedgerPilot is a public portfolio project for Mounir, a Java/Spring developer (~5 years) aiming at remote Forward Deployed Engineer and Applied AI roles. The ledger is a small double-entry system (Spring Boot, Postgres, Kafka). A Python agent reconciles it against source documents, explains the breaks, and stops for a person before any correcting entry is posted.
+LedgerPilot is a small double-entry ledger (Spring Boot, Postgres, Kafka). A Python agent is planned to reconcile it against source documents, explain the breaks, and stop for a person before any correcting entry is posted.
 
-A deterministic scanner finds breaks. The model writes the explanation a reviewer reads. The API posts a correction only after a human approves that finding, and only for the scanner's delta.
+A deterministic scanner will find the breaks. The model will write the explanation a reviewer reads. The API will post a correction only after a human approves that finding, and only for the scanner's delta.
 
 The ledger API posts a balanced transaction and replays the same idempotency key. Spring Boot 3 on Java 21, Flyway schema, Postgres 16, and Kafka (KRaft). The API does not publish to Kafka yet. The build schedule is in [docs/PLAN.md](docs/PLAN.md).
+
+## How it works
+
+Week 1 of the plan is in the repository: a double-entry ledger API that posts a balanced journal, updates stored balances in the same database transaction, and replays a successful request under the same `Idempotency-Key`. Persistence is `JdbcTemplate` and Flyway, not JPA. The reconciliation agent, snapshot endpoint, finding tables, outbox publisher, and AWS deploy are planned and are not in this repository yet.
+
+### Architecture
+
+`docker compose` starts three services. The API talks only to Postgres. Kafka is up so its address stays fixed; the API does not connect to it and does not write the `outbox` table.
+
+```mermaid
+flowchart LR
+  Client[HTTP client] --> API[ledger-api<br/>Spring Boot 3, Java 21]
+  API --> PG[(Postgres 16)]
+  Kafka[Kafka 4.4 KRaft] -.->|listening;<br/>API does not publish yet| API
+
+  Agent[Python agent<br/>planned] -->|GET /reconcile/snapshot| API
+  Agent -->|propose findings| Reviewer[Human reviewer]
+  Reviewer -->|approve or reject| API
+  API -->|correction journal<br/>key corr-findingId<br/>planned| PG
+```
+
+What exists today:
+
+- `POST /transactions` posts a balanced journal, or returns the stored 201 on a matching replay.
+- `GET /accounts/{code}/balance` reads the stored `account_balance` row. It does not add up postings. An unknown code returns 404 `NOT_FOUND`.
+- `GET /transactions/{id}` returns one stored journal: `transactionId`, `externalRef`, `occurredAt`, `correctsFindingId`, and its postings (debits first, then by account code). It never returns the description. An unknown id is 404 `NOT_FOUND`; an id that is not a UUID is 400 `MALFORMED_REQUEST`.
+- `GET /actuator/health/readiness` is up after Flyway has migrated.
+
+What is planned, and not built yet: `GET /reconcile/snapshot`, finding and decision endpoints, a Python agent that scans the snapshot and pauses for a reviewer, an outbox poller that publishes to Kafka, and a cloud path for the agent API.
+
+### Data model
+
+Flyway migration `V1__init.sql` creates six tables. `V2__seed_chart.sql` loads the chart of accounts and a zero `account_balance` row for each account. That zero row has to exist: a later `SELECT ... FOR UPDATE` locks those rows, and a missing row would mean the lock did nothing.
+
+Money is an integer count of minor units (`amount_minor` / `amountMinor`, Java `long`, Postgres `bigint`). $1,500.00 is `150000`. The API never uses `double` or `BigDecimal`, and Jackson rejects a float or a string for `amountMinor` (400 `MALFORMED_REQUEST`). Amounts on a posting must be greater than zero. Direction lives in `side` (`DEBIT` or `CREDIT`), not in the sign of the amount. A debit adds to `debit_minor`; a credit adds to `credit_minor`. Both columns are running sums, not a single net.
+
+The API accepts only one currency on a transaction. The seed uses `USD`. The posting row still stores a currency code so a later SQL seed can create a mismatch for the scanner.
+
+#### `account`
+
+The chart of accounts. `code` is the public identifier (unique text). `type` is one of `ASSET`, `LIABILITY`, `EQUITY`, `INCOME`, `EXPENSE`. `normal_side` is `DEBIT` or `CREDIT`: assets and expenses are debit-normal; liabilities, equity, and income are credit-normal.
+
+Seeded accounts:
+
+| Code | Name | Type | Normal side |
+| --- | --- | --- | --- |
+| 1000 | Cash | ASSET | DEBIT |
+| 1100 | Accounts receivable | ASSET | DEBIT |
+| 2000 | Accounts payable | LIABILITY | CREDIT |
+| 3000 | Owner equity | EQUITY | CREDIT |
+| 4000 | Sales revenue | INCOME | CREDIT |
+| 5000 | Operating expense | EXPENSE | DEBIT |
+| 9999 | Suspense | ASSET | DEBIT |
+
+#### `transaction`
+
+One journal entry. `idempotency_key` is unique and stores the key from a successful post. `external_ref` is indexed and not unique; duplicates are allowed on purpose so a later seed can create a `DUPLICATE_EVENT` bug. `description` is stored, never returned on the API, and never logged. `occurred_at` comes from the request. `created_at` is set by the database. `corrects_finding_id` is reserved for agent corrections and is unused today (no foreign key until findings exist).
+
+#### `posting`
+
+One line of a journal. `amount_minor` must be `> 0`. `currency` is `char(3)`. Indexes exist on `transaction_id` and `account_id`.
+
+#### `account_balance`
+
+A cached running sum per account (`debit_minor`, `credit_minor`). It is updated in the same database transaction as the postings. It is not the source of truth: the planned scanner will compare this row to `sum(postings)` and raise `BALANCE_DRIFT` when they disagree. `GET /accounts/{code}/balance` reads this row.
+
+#### `idempotency_record`
+
+One row per successful post. `key` is the primary key. `request_hash` is a 64-character SHA-256 hex digest of the canonical request. `response_code` and `response_body` (jsonb) are the stored 201. A replay returns those stored bytes and writes nothing.
+
+#### `outbox`
+
+Prepared for a later publisher (`topic`, `aggregate_id`, `payload`, `created_at`, `published_at`). The table exists and stays empty. There is no writer and no Kafka poller yet.
+
+### Posting a transaction
+
+`POST /transactions` requires `Content-Type: application/json` and an `Idempotency-Key` header. A missing header, unreadable JSON, or a decimal or string `amountMinor` is 400 `MALFORMED_REQUEST`. After the request is parsed, `IdempotencyFacade` either returns a stored response, raises 409, or calls `LedgerService.post` inside one `@Transactional` method.
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant F as IdempotencyFacade
+  participant L as LedgerService
+  participant DB as Postgres
+
+  C->>F: POST /transactions + Idempotency-Key
+  F->>F: require 1–255 char key and a complete body
+  F->>F: SHA-256 of canonical JSON
+  F->>DB: findByKey (new read-only transaction)
+  alt key exists, same hash
+    F-->>C: stored 201 body, nothing written
+  else key exists, different hash
+    F-->>C: 409 IDEMPOTENCY_CONFLICT
+  else key is new
+    F->>L: post (one database transaction)
+    L->>DB: load account ids by code
+    L->>L: LedgerInvariants.check
+    alt validation fails
+      L-->>C: 422, transaction rolls back, key is free
+    else balanced and valid
+      L->>DB: insert transaction and postings
+      L->>DB: SELECT account_id ... ORDER BY account_id FOR UPDATE
+      L->>DB: add debit/credit deltas
+      L->>DB: insert idempotency_record (201 body)
+      L-->>C: 201
+    end
+  end
+```
+
+Validation runs in this order, each failure a 422 with the code below. The idempotency key is not stored, so the client can fix the body and reuse the key.
+
+| Code | Rule |
+| --- | --- |
+| `POSTING_COUNT` | A transaction must have 2 to 8 postings. |
+| `NON_POSITIVE_AMOUNT` | Every `amountMinor` must be at least 1. |
+| `UNKNOWN_ACCOUNT` | Every `accountCode` must exist on the chart. |
+| `MIXED_CURRENCY` | Every posting on the transaction must use the same currency. |
+| `AMOUNT_OVERFLOW` | Debit or credit totals overflow a 64-bit integer (`Math.addExact`). |
+| `UNBALANCED` | The debit total must equal the credit total. |
+| `MALFORMED_REQUEST` (400) | Missing or empty key, key longer than 255 characters, missing required fields, or a non-integer `amountMinor`. |
+
+If the checks pass, the same database transaction inserts the `transaction` row and each `posting`, locks the affected `account_balance` rows, applies the deltas, and stores the 201 body on `idempotency_record`. Lines that hit the same account are combined first, so that account is updated once.
+
+The lock is a single query: `SELECT account_id FROM account_balance WHERE account_id IN (...) ORDER BY account_id FOR UPDATE`. The `ORDER BY` is Postgres's UUID order, which is not Java's. Locking in one database-defined order avoids deadlocks between concurrent posts that touch the same accounts in a different request order, without a retry loop.
+
+All of that commits together, or none of it does.
+
+### Idempotency
+
+The header is required. The request hash is SHA-256 (lowercase hex) of a canonical JSON document that covers exactly `description`, `externalRef`, `occurredAt`, and `postings`:
+
+- Object keys are written in sorted order (`description`, `externalRef`, `occurredAt`, `postings`; each posting is `accountCode`, `amountMinor`, `currency`, `side`).
+- Postings are sorted by `accountCode`, then `side`, then their original index, so a request that only reorders lines hashes the same.
+- `occurredAt` is formatted as an ISO-8601 instant in UTC (`2026-11-24T08:00:00Z`). An offset timestamp that names the same instant hashes the same.
+- `externalRef` may be `null`. Description is inside the hash, so a wording change under the same key is a conflict.
+
+Rules:
+
+- Same key and same hash: return the stored status and body. Compare them as raw strings; Postgres `jsonb` may reorder keys, and the body written back is `response_body::text` from that column.
+- Same key and a different hash: 409 `IDEMPOTENCY_CONFLICT`. This check runs first, even when the new body would have been a 422. The original transaction, description, and balances stay as they were.
+- A 422 stores nothing, so the same key can be reused with a fixed body.
+- Only a successful post consumes the key.
+
+The facade itself is not `@Transactional`. `LedgerService.post` is. If two requests with the same new key run at once, one insert wins and the other hits Postgres unique-violation `23505` (on `idempotency_record.key` or `transaction.idempotency_key`). That exception is caught **outside** the posting transaction, after that transaction has rolled back. The facade then reads the winning row in a new read-only transaction (`findByKey` uses `Propagation.REQUIRES_NEW`) and applies the same hash check. Catching the conflict inside the posting transaction would leave that transaction marked rollback-only.
+
+### Privacy and logging
+
+`description` is a required field and is saved on `transaction`. It is not included in the 201 body. The API does not log request bodies or descriptions: there is no request-logging filter, JDBC debug logging is off, and Spring's error responses are configured not to echo the message, path, or exception. Logs and (later) model prompts are allowed to carry ids, account codes, sides, and minor-unit amounts only.
+
+### Tests
+
+From `ledger-api/`:
+
+```bash
+mvn -B test
+```
+
+Surefire runs both `*Test.java` and `*IT.java`. That command should report 17 tests: `RequestHasherTest` (4), `LedgerInvariantsTest` (7), `LedgerPostingIT` (3), and `TransactionLookupIT` (3).
+
+GitHub Actions runs the same suite on every pull request and on pushes to `main` (`.github/workflows/ledger-api.yml`: JDK 21, `mvn -B verify`). Testcontainers uses the Docker engine that the `ubuntu-latest` runner already has.
+
+- `RequestHasherTest` is a unit test with no Spring context. It pins the SHA-256 digest of the sample INV-1042 invoice, checks that reversed postings produce the same digest, checks that an offset timestamp matching `2026-11-24T08:00:00Z` hashes the same, and pins a different digest when `externalRef` is null.
+- `LedgerInvariantsTest` is also a unit test. It accepts one balanced invoice and has one failure case for each 422 code: posting count (one line, and nine lines), a zero amount, an unknown account, mixed USD/EUR, unequal debit and credit, and an `amountMinor` sum that overflows `long`.
+- `TransactionLookupIT` posts INV-1042 with the credit line first, then reads it back with `GET /transactions/{id}`: same id, ref, and timestamp, debit line first, no description anywhere in the body. It also pins the 404 for an unknown id and the 400 for an id that is not a UUID.
+- `LedgerPostingIT` boots the API on a random port against a Testcontainers `postgres:16` container, using `@ServiceConnection` so the test does not use the `localhost:5432` URL in `application.yml`. The test class is not `@Transactional`. It covers: a balanced INV-1042 post returns 201 with no description in the body, writes 1 transaction, 2 postings, 1 idempotency row and 0 outbox rows, and moves 1100 to debit 150000 and 4000 to credit 150000; a replay returns the identical body string and leaves those counts unchanged; an unbalanced post (credit 140000) returns 422 `UNBALANCED`, writes nothing, and leaves the key free for a later balanced post; the same key with a changed description returns 409 and does not change the stored description or the balances.
+
+`GET /accounts/{code}/balance` is exercised by the integration test. A Docker Desktop (or Engine) install is needed for Testcontainers. Compose is not required for `mvn test`.
+
+### Reconciliation agent (planned)
+
+Nothing in this section exists in the repository yet. The shape below is the build plan in [docs/PLAN.md](docs/PLAN.md).
+
+The agent will be a Python 3.12 package (`ledgerpilot_agent`) driven by LangGraph:
+
+```text
+load_snapshot → scan → explain → propose → (human approval interrupt) → apply → summarize
+```
+
+`load_snapshot` will call `GET /reconcile/snapshot`. That endpoint will return stored balances, postings, and source documents: ids, account codes, sides, amounts, currencies, and timestamps. It will not return descriptions, account names, or idempotency keys. The snapshot plus a new `run_id` is the state the scanner sees.
+
+`scan` will be pure functions, one per finding type. It will not call the model. The ten types, one seeded bug each:
+
+| Type | What it detects |
+| --- | --- |
+| `BALANCE_DRIFT` | Stored debit/credit on `account_balance` does not equal the sum of postings for that account. |
+| `UNBALANCED_JOURNAL` | One transaction's debits do not equal its credits. |
+| `DUPLICATE_EVENT` | More than one transaction shares a source document's `external_ref`. |
+| `AMOUNT_MISMATCH` | The linked ledger amount differs from the source document by more than 1 minor unit. |
+| `WRONG_ACCOUNT` | Linked accounts differ from the source pair, and the pair is not simply reversed. |
+| `SWAPPED_SIDES` | Debit and credit codes are the source pair reversed. |
+| `CURRENCY_MISMATCH` | A transaction's postings use more than one currency. |
+| `ROUNDING_GAP` | Source amount minus the linked total is exactly 1 minor unit. |
+| `SUSPENSE_BALANCE` | Account 9999 has a non-zero net. |
+| `MISSING_ENTRY` | A source document has no transaction. |
+
+The model will only write a short explanation of a finding the scanner already produced. It will not add findings or supply an amount that gets posted. If the model call fails, is blocked by a guardrail, or mentions an amount that is not the finding's amount, a fixed template is stored instead, so a model outage cannot hide a real break.
+
+`propose` will insert `PROPOSED` findings and then interrupt. Nothing is posted at that step. A person approves or rejects each finding. On resume, `apply` will read those decisions from the database, not from the resume payload. For each `APPROVED` finding it will call `POST /findings/{id}/correction` with idempotency key `corr-{findingId}`. The server, not the model, will build the repair from the finding type and the scanner's `amount_minor`.
+
+Most repairs are a new journal that leaves history in place. Two exceptions are named by the scanner: `BALANCE_DRIFT` recomputes the balance row from postings (a new journal would change the books to match a bad cache); `UNBALANCED_JOURNAL` appends the missing posting on the original journal. `CURRENCY_MISMATCH` posts nothing and becomes `ACKNOWLEDGED` (inventing an FX rate is out of scope). A reject writes nothing. A second apply is a no-op because the status is already `CORRECTED` or `ACKNOWLEDGED`.
+
+Evals will use 10 seeded bugs (b01–b10) and 3 clean events (c01–c03). Scanner tests, with no model, must find all 10 and raise nothing on the clean events. A faithfulness scorer will check that a model rationale mentions the finding type, the account codes, and the repair amount, and that no other long number remains. CI guardrail tests (week 3, GitHub Actions, no cloud credentials) will assert that a correction is posted only after approval, and only for the scanner's delta. A live Bedrock run will be dispatch-only and not a merge gate. There is no LLM-as-judge.
+
+Week 3 will deploy the **agent API**, not the ledger. The ledger stays on Compose. The planned AWS cut is a SAM stack: a Python Lambda, an HTTP API, DynamoDB tables for findings and runs, Amazon Bedrock plus a Guardrail (PII filters and a denied topic for posting without approval), and IAM scoped to those resource ARNs (`InvokeModel` / `Converse`, `ApplyGuardrail`, DynamoDB item operations, and that function's log group). No `*` resource, no VPC, no RDS in December. The recorded demo uses the local path, where an approval posts a real correcting journal. The cloud path explains findings and records approvals; it does not write to Postgres.
+
+### Repository layout
+
+```text
+ledgerpilot/
+├── README.md
+├── .github/workflows/
+│   └── ledger-api.yml          # mvn -B verify on pull requests and main
+├── docker-compose.yml          # Postgres 16, Kafka 4.4 KRaft, ledger-api
+├── docs/
+│   ├── PLAN.md                 # build plan and day-by-day checklist
+│   └── pull-requests.md        # what each stacked pull request added
+└── ledger-api/                 # Maven, Java 21, Spring Boot 3.5
+    ├── Dockerfile
+    ├── pom.xml
+    └── src/
+        ├── main/java/dev/mounir/ledgerpilot/
+        │   ├── LedgerApplication.java
+        │   ├── account/        # account lookup and stored balance
+        │   ├── api/            # controllers, error body, Jackson config
+        │   ├── idempotency/    # facade, hasher, stored response
+        │   └── ledger/         # command, invariants, posting service, journal lookup
+        ├── main/resources/
+        │   ├── application.yml
+        │   └── db/migration/
+        │       ├── V1__init.sql
+        │       └── V2__seed_chart.sql
+        └── test/java/dev/mounir/ledgerpilot/
+            ├── idempotency/RequestHasherTest.java
+            └── ledger/
+                ├── LedgerInvariantsTest.java
+                ├── LedgerPostingIT.java
+                └── TransactionLookupIT.java
+```
+
+Planned directories, not present yet: `agent/` (LangGraph, scanner, evals), `ui/index.html`, and `infra/aws/template.yaml`.
 
 ## Run
 
@@ -188,6 +428,19 @@ curl -sS http://localhost:8080/accounts/4000/balance
 {"accountCode":"4000","debitMinor":0,"creditMinor":150000}
 ```
 
+Read the journal back by id (the id is in `inv-1042.post.json`):
+
+```bash
+TX_ID=$(python3 -c 'import json; print(json.load(open("inv-1042.post.json"))["transactionId"])')
+curl -sS http://localhost:8080/transactions/$TX_ID
+```
+
+```json
+{"transactionId":"5bc7823c-3a30-4e33-9c94-916da038fa60","externalRef":"INV-1042","occurredAt":"2026-11-24T08:00:00Z","correctsFindingId":null,"postings":[{"accountCode":"1100","side":"DEBIT","amountMinor":150000,"currency":"USD"},{"accountCode":"4000","side":"CREDIT","amountMinor":150000,"currency":"USD"}]}
+```
+
+The description is not in that body either.
+
 ```bash
 docker compose exec -T postgres psql -U ledger -d ledgerpilot -c \
   "SELECT (SELECT count(*) FROM transaction) AS transactions, (SELECT count(*) FROM posting) AS postings, (SELECT count(*) FROM idempotency_record) AS idempotency_records, (SELECT count(*) FROM outbox) AS outbox;"
@@ -208,13 +461,15 @@ docker compose down
 
 ## Status
 
+The compose stack, schema, and posting API are public. The reconciliation agent, evals, and AWS deploy are still planned; they are not in this repository yet.
+
 | When | What is public |
 | --- | --- |
-| Week of Nov 24, 2026 | Compose, schema, health, and the posting API (201, replay, 409, 422). |
-| Week of Dec 1 | Reconciliation agent, 10 seeded bugs, local evals. |
-| Week of Dec 8 | Guardrail evals in GitHub Actions, Bedrock, a small AWS deploy, a one-page approval UI. |
-| Week of Dec 15 | Demo video and this pilot plan filled in with measured results. |
-| January 2027 | Text2SQL (read-only), 30 seeded bugs, stretch deploy of the ledger. |
+| Week of Nov 24, 2026 | Compose, schema, health, and the posting API (201, replay, 409, 422). `GET /transactions/{id}` and the `ledger-api` GitHub Actions workflow followed. |
+| Week of Dec 1 | Planned: reconciliation agent, 10 seeded bugs, local evals. |
+| Week of Dec 8 | Planned: guardrail evals in GitHub Actions, Bedrock, a small AWS deploy, a one-page approval UI. |
+| Week of Dec 15 | Planned: demo video and this pilot plan filled in with measured results. |
+| January 2027 | Planned: Text2SQL (read-only), 30 seeded bugs, stretch deploy of the ledger. |
 
 ## Pilot plan
 
@@ -236,7 +491,7 @@ The scanner is the system's own baseline. On this dataset it should find every s
 2. **Scanner recall, 100% on the 10 bugs, 0 findings on the 3 clean events.** A miss here is a bug in the scanner, not a model miss.
 3. **Explanation faithfulness, at least 8 of 10.** On one live model run, the rationale mentions the correct finding type, account code, and amount, and it mentions no amount that is not in the finding.
 4. **Idempotency.** Replaying a successful `Idempotency-Key` returns the original transaction and does not create a second one. Covered by the Testcontainers test.
-5. **Reviewers, 2 of 3.** Two of the three first users can approve one finding and reject one from the written script, without Mounir using the keyboard.
+5. **Reviewers, 2 of 3.** Two of the three first users can approve one finding and reject one from the written script, without the author using the keyboard.
 
 ### First slice
 
@@ -252,7 +507,7 @@ The first users are three people and a script:
 | --- | --- | --- |
 | Reviewer A, finance-literate, not the author | Week of Dec 8 | 20 minutes on the local demo. Says whether a finding is intelligible. |
 | Reviewer B, backend peer | Week of Dec 8 | Same script, focused on the approval gate and idempotent replay. |
-| Mounir, cold | Wed Dec 16 | Runs the demo from the README only, a day after last touching the code. |
+| The author, cold | Wed Dec 16 | Runs the demo from the README only, a day after last touching the code. |
 
 Notes from those sessions land in the README in week 4, including feedback that was not acted on.
 
