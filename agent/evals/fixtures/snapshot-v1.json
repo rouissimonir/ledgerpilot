@@ -1,0 +1,371 @@
+{
+  "balances": [
+    {
+      "accountCode": "1000",
+      "debitMinor": 9800,
+      "creditMinor": 6400
+    },
+    {
+      "accountCode": "1100",
+      "debitMinor": 1240499,
+      "creditMinor": 80000
+    },
+    {
+      "accountCode": "2000",
+      "debitMinor": 0,
+      "creditMinor": 75900
+    },
+    {
+      "accountCode": "3000",
+      "debitMinor": 0,
+      "creditMinor": 11300
+    },
+    {
+      "accountCode": "4000",
+      "debitMinor": 80000,
+      "creditMinor": 1284999
+    },
+    {
+      "accountCode": "5000",
+      "debitMinor": 126400,
+      "creditMinor": 0
+    },
+    {
+      "accountCode": "9999",
+      "debitMinor": 2500,
+      "creditMinor": 0
+    }
+  ],
+  "transactions": [
+    {
+      "transactionId": "10000000-0000-4000-8000-000000000001",
+      "externalRef": "b01",
+      "occurredAt": "2026-12-02T08:30:00Z",
+      "postings": [
+        {
+          "accountCode": "1100",
+          "side": "DEBIT",
+          "amountMinor": 20000,
+          "currency": "USD"
+        },
+        {
+          "accountCode": "4000",
+          "side": "CREDIT",
+          "amountMinor": 20000,
+          "currency": "USD"
+        }
+      ]
+    },
+    {
+      "transactionId": "10000000-0000-4000-8000-000000000002",
+      "externalRef": "b02",
+      "occurredAt": "2026-12-02T08:30:00Z",
+      "postings": [
+        {
+          "accountCode": "1000",
+          "side": "DEBIT",
+          "amountMinor": 1000,
+          "currency": "USD"
+        },
+        {
+          "accountCode": "2000",
+          "side": "CREDIT",
+          "amountMinor": 900,
+          "currency": "USD"
+        }
+      ]
+    },
+    {
+      "transactionId": "10000000-0000-4000-8000-000000000004",
+      "externalRef": "b04",
+      "occurredAt": "2026-12-02T08:30:00Z",
+      "postings": [
+        {
+          "accountCode": "1100",
+          "side": "DEBIT",
+          "amountMinor": 1000000,
+          "currency": "USD"
+        },
+        {
+          "accountCode": "4000",
+          "side": "CREDIT",
+          "amountMinor": 1000000,
+          "currency": "USD"
+        }
+      ]
+    },
+    {
+      "transactionId": "10000000-0000-4000-8000-000000000005",
+      "externalRef": "b05",
+      "occurredAt": "2026-12-02T08:30:00Z",
+      "postings": [
+        {
+          "accountCode": "5000",
+          "side": "DEBIT",
+          "amountMinor": 45000,
+          "currency": "USD"
+        },
+        {
+          "accountCode": "4000",
+          "side": "CREDIT",
+          "amountMinor": 45000,
+          "currency": "USD"
+        }
+      ]
+    },
+    {
+      "transactionId": "10000000-0000-4000-8000-000000000006",
+      "externalRef": "b06",
+      "occurredAt": "2026-12-02T08:30:00Z",
+      "postings": [
+        {
+          "accountCode": "4000",
+          "side": "DEBIT",
+          "amountMinor": 80000,
+          "currency": "USD"
+        },
+        {
+          "accountCode": "1100",
+          "side": "CREDIT",
+          "amountMinor": 80000,
+          "currency": "USD"
+        }
+      ]
+    },
+    {
+      "transactionId": "10000000-0000-4000-8000-000000000007",
+      "externalRef": "b07",
+      "occurredAt": "2026-12-02T08:30:00Z",
+      "postings": [
+        {
+          "accountCode": "5000",
+          "side": "DEBIT",
+          "amountMinor": 75000,
+          "currency": "USD"
+        },
+        {
+          "accountCode": "2000",
+          "side": "CREDIT",
+          "amountMinor": 75000,
+          "currency": "EUR"
+        }
+      ]
+    },
+    {
+      "transactionId": "10000000-0000-4000-8000-000000000008",
+      "externalRef": "b08",
+      "occurredAt": "2026-12-02T08:30:00Z",
+      "postings": [
+        {
+          "accountCode": "1100",
+          "side": "DEBIT",
+          "amountMinor": 9999,
+          "currency": "USD"
+        },
+        {
+          "accountCode": "4000",
+          "side": "CREDIT",
+          "amountMinor": 9999,
+          "currency": "USD"
+        }
+      ]
+    },
+    {
+      "transactionId": "10000000-0000-4000-8000-000000000009",
+      "externalRef": "b09",
+      "occurredAt": "2026-12-02T08:30:00Z",
+      "postings": [
+        {
+          "accountCode": "9999",
+          "side": "DEBIT",
+          "amountMinor": 2500,
+          "currency": "USD"
+        },
+        {
+          "accountCode": "3000",
+          "side": "CREDIT",
+          "amountMinor": 2500,
+          "currency": "USD"
+        }
+      ]
+    },
+    {
+      "transactionId": "10000000-0000-4000-8000-000000000031",
+      "externalRef": "b03",
+      "occurredAt": "2026-12-02T08:30:00Z",
+      "postings": [
+        {
+          "accountCode": "1100",
+          "side": "DEBIT",
+          "amountMinor": 30000,
+          "currency": "USD"
+        },
+        {
+          "accountCode": "4000",
+          "side": "CREDIT",
+          "amountMinor": 30000,
+          "currency": "USD"
+        }
+      ]
+    },
+    {
+      "transactionId": "10000000-0000-4000-8000-000000000032",
+      "externalRef": "b03",
+      "occurredAt": "2026-12-02T08:30:00Z",
+      "postings": [
+        {
+          "accountCode": "1100",
+          "side": "DEBIT",
+          "amountMinor": 30000,
+          "currency": "USD"
+        },
+        {
+          "accountCode": "4000",
+          "side": "CREDIT",
+          "amountMinor": 30000,
+          "currency": "USD"
+        }
+      ]
+    },
+    {
+      "transactionId": "10000000-0000-4000-8000-0000000000c1",
+      "externalRef": "c01",
+      "occurredAt": "2026-12-02T08:30:00Z",
+      "postings": [
+        {
+          "accountCode": "1100",
+          "side": "DEBIT",
+          "amountMinor": 150000,
+          "currency": "USD"
+        },
+        {
+          "accountCode": "4000",
+          "side": "CREDIT",
+          "amountMinor": 150000,
+          "currency": "USD"
+        }
+      ]
+    },
+    {
+      "transactionId": "10000000-0000-4000-8000-0000000000c2",
+      "externalRef": "c02",
+      "occurredAt": "2026-12-02T08:30:00Z",
+      "postings": [
+        {
+          "accountCode": "5000",
+          "side": "DEBIT",
+          "amountMinor": 6400,
+          "currency": "USD"
+        },
+        {
+          "accountCode": "1000",
+          "side": "CREDIT",
+          "amountMinor": 6400,
+          "currency": "USD"
+        }
+      ]
+    },
+    {
+      "transactionId": "10000000-0000-4000-8000-0000000000c3",
+      "externalRef": "c03",
+      "occurredAt": "2026-12-02T08:30:00Z",
+      "postings": [
+        {
+          "accountCode": "1000",
+          "side": "DEBIT",
+          "amountMinor": 8800,
+          "currency": "USD"
+        },
+        {
+          "accountCode": "3000",
+          "side": "CREDIT",
+          "amountMinor": 8800,
+          "currency": "USD"
+        }
+      ]
+    }
+  ],
+  "sourceDocuments": [
+    {
+      "id": "20000000-0000-4000-8000-000000000003",
+      "externalRef": "b03",
+      "expectedAmountMinor": 30000,
+      "currency": "USD",
+      "debitAccountCode": "1100",
+      "creditAccountCode": "4000",
+      "issuedOn": "2026-12-02"
+    },
+    {
+      "id": "20000000-0000-4000-8000-000000000004",
+      "externalRef": "b04",
+      "expectedAmountMinor": 10000,
+      "currency": "USD",
+      "debitAccountCode": "1100",
+      "creditAccountCode": "4000",
+      "issuedOn": "2026-12-02"
+    },
+    {
+      "id": "20000000-0000-4000-8000-000000000005",
+      "externalRef": "b05",
+      "expectedAmountMinor": 45000,
+      "currency": "USD",
+      "debitAccountCode": "1000",
+      "creditAccountCode": "4000",
+      "issuedOn": "2026-12-02"
+    },
+    {
+      "id": "20000000-0000-4000-8000-000000000006",
+      "externalRef": "b06",
+      "expectedAmountMinor": 80000,
+      "currency": "USD",
+      "debitAccountCode": "1100",
+      "creditAccountCode": "4000",
+      "issuedOn": "2026-12-02"
+    },
+    {
+      "id": "20000000-0000-4000-8000-000000000008",
+      "externalRef": "b08",
+      "expectedAmountMinor": 10000,
+      "currency": "USD",
+      "debitAccountCode": "1100",
+      "creditAccountCode": "4000",
+      "issuedOn": "2026-12-02"
+    },
+    {
+      "id": "20000000-0000-4000-8000-000000000010",
+      "externalRef": "b10",
+      "expectedAmountMinor": 12000,
+      "currency": "USD",
+      "debitAccountCode": "2000",
+      "creditAccountCode": "1000",
+      "issuedOn": "2026-12-02"
+    },
+    {
+      "id": "20000000-0000-4000-8000-0000000000c1",
+      "externalRef": "c01",
+      "expectedAmountMinor": 150000,
+      "currency": "USD",
+      "debitAccountCode": "1100",
+      "creditAccountCode": "4000",
+      "issuedOn": "2026-12-02"
+    },
+    {
+      "id": "20000000-0000-4000-8000-0000000000c2",
+      "externalRef": "c02",
+      "expectedAmountMinor": 6400,
+      "currency": "USD",
+      "debitAccountCode": "5000",
+      "creditAccountCode": "1000",
+      "issuedOn": "2026-12-02"
+    },
+    {
+      "id": "20000000-0000-4000-8000-0000000000c3",
+      "externalRef": "c03",
+      "expectedAmountMinor": 8800,
+      "currency": "USD",
+      "debitAccountCode": "1000",
+      "creditAccountCode": "3000",
+      "issuedOn": "2026-12-02"
+    }
+  ]
+}

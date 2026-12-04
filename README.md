@@ -10,7 +10,7 @@ The ledger API posts a balanced transaction and replays the same idempotency key
 
 ## How it works
 
-Week 1 of the plan is in the repository: a double-entry ledger API that posts a balanced journal, updates stored balances in the same database transaction, and replays a successful request under the same `Idempotency-Key`, plus an outbox that publishes each posted journal to Kafka. Persistence is `JdbcTemplate` and Flyway, not JPA. Week 2 has started: the `source_document` and `finding` tables, a read-only `GET /reconcile/snapshot`, and a Python package (`agent/`) with an HTTP client and CLI. The scanner, the approval gate, and the AWS deploy are planned.
+Week 1 of the plan is in the repository: a double-entry ledger API that posts a balanced journal, updates stored balances in the same database transaction, and replays a successful request under the same `Idempotency-Key`, plus an outbox that publishes each posted journal to Kafka. Persistence is `JdbcTemplate` and Flyway, not JPA. Week 2 has started: the `source_document` and `finding` tables, a read-only `GET /reconcile/snapshot`, a Python package (`agent/`) with an HTTP client and CLI, and the seeded eval dataset (10 bugs, 3 clean controls) with a reset script. The scanner, the approval gate, and the AWS deploy are planned.
 
 ### Architecture
 
@@ -225,6 +225,30 @@ uv run pytest
 
 `balances` is the stored cache, ordered by account code, not a recomputed sum: the drift check needs the cache as stored. `transactions` are ordered by `occurredAt` then id, and postings inside each are debits first, then by account code. `sourceDocuments` are ordered by `externalRef`. No description, account name, idempotency key, or finding text is selected, and `ReconcileSnapshotIT` fails if any key outside that list appears.
 
+### Seeded cases
+
+The eval dataset is 10 seeded bugs and 3 clean controls, one SQL file each in `ledger-api/src/main/resources/db/seed/`. They are outside `db/migration`, so Flyway never loads them and the integration tests never see them. `scripts/reset-ledger.sh` drops the Compose volumes, boots the stack, lets Flyway apply V1–V3, feeds every seed file to `psql` with `ON_ERROR_STOP`, and runs `scripts/check-seeds.sql`. Two of the bugs (b02, b07) are journals the API would reject with 422, which is why the seeds are SQL and not API posts.
+
+| Case | Type | What the seed does | Accounts | Repair (minor units) |
+| --- | --- | --- | --- | --- |
+| b01 | `BALANCE_DRIFT` | Balanced 20000 journal on 1100/4000, then the 1100 debit cache is bumped by 500 | 1100 | 500 |
+| b02 | `UNBALANCED_JOURNAL` | Debit 1000 for 1000, credit 2000 for 900 | 1000, 2000 | 100 |
+| b03 | `DUPLICATE_EVENT` | One 30000 source, two journals with the same `external_ref` under two keys | 1100, 4000 | 30000 |
+| b04 | `AMOUNT_MISMATCH` | Source 10000, journal 1000000 (scale error) | 1100, 4000 | 990000 |
+| b05 | `WRONG_ACCOUNT` | Source debit 1000 / credit 4000, journal debited 5000 | 1000, 5000 | 45000 |
+| b06 | `SWAPPED_SIDES` | Source 1100/4000 for 80000, journal is the exact reverse | 1100, 4000 | 160000 |
+| b07 | `CURRENCY_MISMATCH` | Debit 5000 75000 USD, credit 2000 75000 EUR | 5000, 2000 | 75000 |
+| b08 | `ROUNDING_GAP` | Source 10000, journal 9999 on 1100/4000 | 1100, 4000 | 1 |
+| b09 | `SUSPENSE_BALANCE` | 2500 parked on suspense 9999 against 3000, no source | 9999 | 2500 |
+| b10 | `MISSING_ENTRY` | Source 12000 debit 2000 / credit 1000, no journal | 2000, 1000 | 12000 |
+| c01–c03 | clean | One source and the one matching journal each (150000, 6400, 8800) | — | — |
+
+Every file uses fixed ids (`10000000-…` for journals, `20000000-…` for sources), stores the case id as the description, and adds each posting to `account_balance` with `+=`, so the only cache lie is b01's 500. The same table, as data, is `agent/evals/dataset/v1/cases.yaml` (`id`, `seed`, `expected_type`, `expected_accounts`, `expected_amount_minor`).
+
+`check-seeds.sql` is a `DO` block with one predicate per case (for example, b01: only 1100's stored debit differs from its posting sum, by exactly 500; c01: exactly one balanced single-currency journal whose accounts and amount equal the source). It also requires 13 journals, 26 postings, 9 source documents, and 0 findings and outbox rows. Any failure raises an exception that names the case ids. On success it prints `bad=10 good=3`, and the reset script fails unless `cases.yaml` has the same 10 and 3.
+
+`agent/evals/fixtures/snapshot-v1.json` is `GET /reconcile/snapshot` captured right after a reset (`scripts/export-snapshot.sh`). The scanner tests run on that file with no database, so the fixture and the seeds cannot drift apart without a visible diff.
+
 ### Reconciliation agent
 
 Only the HTTP client and CLI in `agent/` exist today. The rest of this section is the build plan in [docs/PLAN.md](docs/PLAN.md).
@@ -258,7 +282,7 @@ The model will only write a short explanation of a finding the scanner already p
 
 Most repairs are a new journal that leaves history in place. Two exceptions are named by the scanner: `BALANCE_DRIFT` recomputes the balance row from postings (a new journal would change the books to match a bad cache); `UNBALANCED_JOURNAL` appends the missing posting on the original journal. `CURRENCY_MISMATCH` posts nothing and becomes `ACKNOWLEDGED` (inventing an FX rate is out of scope). A reject writes nothing. A second apply is a no-op because the status is already `CORRECTED` or `ACKNOWLEDGED`.
 
-Evals will use 10 seeded bugs (b01–b10) and 3 clean events (c01–c03). Scanner tests, with no model, must find all 10 and raise nothing on the clean events. A faithfulness scorer will check that a model rationale mentions the finding type, the account codes, and the repair amount, and that no other long number remains. CI guardrail tests (week 3, GitHub Actions, no cloud credentials) will assert that a correction is posted only after approval, and only for the scanner's delta. A live Bedrock run will be dispatch-only and not a merge gate. There is no LLM-as-judge.
+Evals use the 10 seeded bugs (b01–b10) and 3 clean events (c01–c03) above. Scanner tests, with no model, must find all 10 and raise nothing on the clean events. A faithfulness scorer will check that a model rationale mentions the finding type, the account codes, and the repair amount, and that no other long number remains. CI guardrail tests (week 3, GitHub Actions, no cloud credentials) will assert that a correction is posted only after approval, and only for the scanner's delta. A live Bedrock run will be dispatch-only and not a merge gate. There is no LLM-as-judge.
 
 Week 3 will deploy the **agent API**, not the ledger. The ledger stays on Compose. The planned AWS cut is a SAM stack: a Python Lambda, an HTTP API, DynamoDB tables for findings and runs, Amazon Bedrock plus a Guardrail (PII filters and a denied topic for posting without approval), and IAM scoped to those resource ARNs (`InvokeModel` / `Converse`, `ApplyGuardrail`, DynamoDB item operations, and that function's log group). No `*` resource, no VPC, no RDS in December. The recorded demo uses the local path, where an approval posts a real correcting journal. The cloud path explains findings and records approvals; it does not write to Postgres.
 
@@ -273,11 +297,18 @@ ledgerpilot/
 ├── agent/                      # Python 3.12, uv
 │   ├── pyproject.toml
 │   ├── uv.lock
+│   ├── evals/
+│   │   ├── dataset/v1/cases.yaml   # expected finding per seeded case
+│   │   └── fixtures/snapshot-v1.json  # snapshot of the seeded ledger
 │   ├── src/ledgerpilot_agent/
 │   │   ├── cli.py              # python -m ledgerpilot_agent balance|snapshot
 │   │   └── tools.py            # LedgerClient (httpx)
 │   └── tests/
 ├── docker-compose.yml          # Postgres 16, Kafka 4.4 KRaft, ledger-api
+├── scripts/
+│   ├── reset-ledger.sh         # wipe volumes, boot, load seeds, check bad=10 good=3
+│   ├── check-seeds.sql
+│   └── export-snapshot.sh      # refresh agent/evals/fixtures/snapshot-v1.json
 ├── docs/
 │   ├── PLAN.md                 # build plan and day-by-day checklist
 │   └── pull-requests.md        # what each stacked pull request added
@@ -299,6 +330,7 @@ ledgerpilot/
         │       ├── V1__init.sql
         │       ├── V2__seed_chart.sql
         │       └── V3__source_document_and_finding.sql
+        ├── main/resources/db/seed/   # b01–b10, c01–c03; loaded by the reset script only
         └── test/java/dev/mounir/ledgerpilot/
             ├── idempotency/RequestHasherTest.java
             ├── ledger/
@@ -554,6 +586,36 @@ An unknown code prints `ledger API error: 404 NOT_FOUND: unknown account` and ex
 
 The `inv-1042*.json` files are scratch in the current directory.
 
+### Reset to the seeded cases
+
+This wipes the database (including the INV-1042 post above) and loads b01–b10 and c01–c03:
+
+```bash
+bash scripts/reset-ledger.sh
+```
+
+The last line is:
+
+```text
+bad=10 good=3
+```
+
+The seeded ledger, from the Python client:
+
+```bash
+cd agent
+uv run python -m ledgerpilot_agent balance 1100
+uv run python -m ledgerpilot_agent snapshot
+cd ..
+```
+
+```text
+{"accountCode": "1100", "debitMinor": 1240499, "creditMinor": 80000}
+{"balances": 7, "transactions": 13, "sourceDocuments": 9}
+```
+
+1100's stored debit is 1240499: the 1239999 its postings add up to, plus b01's 500.
+
 ```bash
 docker compose down
 ```
@@ -565,7 +627,7 @@ The compose stack, schema, and posting API are public. The reconciliation agent,
 | When | What is public |
 | --- | --- |
 | Week of Nov 24, 2026 | Compose, schema, health, and the posting API (201, replay, 409, 422). `GET /transactions/{id}`, the `ledger-api` GitHub Actions workflow, and the Kafka outbox publisher followed. |
-| Week of Dec 1 | `source_document` and `finding` tables, `GET /reconcile/snapshot`, and the Python client. Planned: 10 seeded bugs, the scanner, the approval gate, local evals. |
+| Week of Dec 1 | `source_document` and `finding` tables, `GET /reconcile/snapshot`, and the Python client. 10 seeded bugs and 3 clean controls with a reset script and a snapshot fixture. Planned: the scanner, the approval gate, local evals. |
 | Week of Dec 8 | Planned: guardrail evals in GitHub Actions, Bedrock, a small AWS deploy, a one-page approval UI. |
 | Week of Dec 15 | Planned: demo video and this pilot plan filled in with measured results. |
 | January 2027 | Planned: Text2SQL (read-only), 30 seeded bugs, stretch deploy of the ledger. |
