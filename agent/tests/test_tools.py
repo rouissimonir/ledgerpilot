@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import httpx
 import pytest
@@ -73,3 +74,13 @@ def test_snapshot_command_prints_counts(capsys):
     client, _ = client_for(lambda r: httpx.Response(200, json=snapshot))
     assert main(["snapshot"], client=client) == 0
     assert json.loads(capsys.readouterr().out) == {"balances": 1, "transactions": 0, "sourceDocuments": 0}
+
+
+def test_scan_command_prints_one_finding_per_line(capsys):
+    fixture = Path(__file__).resolve().parents[1] / "evals" / "fixtures" / "snapshot-v1.json"
+    client, seen = client_for(lambda r: httpx.Response(500))
+    assert main(["scan", "--file", str(fixture)], client=client) == 0
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [line["type"] for line in lines][:2] == ["BALANCE_DRIFT", "UNBALANCED_JOURNAL"]
+    assert len(lines) == 10
+    assert seen == []
