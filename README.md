@@ -2,15 +2,15 @@
 
 An AI reconciliation agent for a double-entry ledger, with evals and guardrails.
 
-LedgerPilot is a small double-entry ledger (Spring Boot, Postgres, Kafka). A Python agent is planned to reconcile it against source documents, explain the breaks, and stop for a person before any correcting entry is posted.
+LedgerPilot is a small double-entry ledger (Spring Boot, Postgres, Kafka). A Python agent reconciles it against source documents, explains the breaks, and stops for a person before any correcting entry is posted.
 
-A deterministic scanner will find the breaks. The model will write the explanation a reviewer reads. The API will post a correction only after a human approves that finding, and only for the scanner's delta.
+A deterministic scanner finds the breaks. A model seam writes the explanation a reviewer reads (a fixed template today). The API posts a correction only after a human approves that finding, and only for the scanner's delta.
 
 The ledger API posts a balanced transaction and replays the same idempotency key. Spring Boot 3 on Java 21, Flyway schema, Postgres 16, and Kafka (KRaft). Every posted journal also writes an outbox event in the same database transaction, and a poller publishes it to Kafka. The build schedule is in [docs/PLAN.md](docs/PLAN.md).
 
 ## How it works
 
-Week 1 of the plan is in the repository: a double-entry ledger API that posts a balanced journal, updates stored balances in the same database transaction, and replays a successful request under the same `Idempotency-Key`, plus an outbox that publishes each posted journal to Kafka. Persistence is `JdbcTemplate` and Flyway, not JPA. Week 2 has started: the `source_document` and `finding` tables, a read-only `GET /reconcile/snapshot`, a Python package (`agent/`) with an HTTP client and CLI, the seeded eval dataset (10 bugs, 3 clean controls) with a reset script, and the deterministic scanner. The scanner, the approval gate, and the AWS deploy are planned.
+Week 1 of the plan is in the repository: a double-entry ledger API that posts a balanced journal, updates stored balances in the same database transaction, and replays a successful request under the same `Idempotency-Key`, plus an outbox that publishes each posted journal to Kafka. Persistence is `JdbcTemplate` and Flyway, not JPA. Week 2 has started: the `source_document` and `finding` tables, a read-only `GET /reconcile/snapshot`, a Python package (`agent/`) with an HTTP client and CLI, the seeded eval dataset (10 bugs, 3 clean controls) with a reset script, the deterministic scanner, and the approval gate: finding and decision endpoints, a server-built correction for each finding type, and a LangGraph graph that stops before `apply` until a person has decided. Model explanations, guardrail evals, and the AWS deploy are planned.
 
 ### Architecture
 
@@ -22,10 +22,11 @@ flowchart LR
   API --> PG[(Postgres 16)]
   API -->|outbox poller<br/>ledger.transactions.posted| Kafka[Kafka 4.4 KRaft]
 
-  Agent[Python agent<br/>client + scanner] -->|GET /reconcile/snapshot| API
-  Agent -->|propose findings| Reviewer[Human reviewer]
-  Reviewer -->|approve or reject| API
-  API -->|correction journal<br/>key corr-findingId<br/>planned| PG
+  Agent[Python agent<br/>LangGraph + scanner] -->|GET /reconcile/snapshot<br/>POST /findings| API
+  Reviewer[Human reviewer] -->|POST /findings/id/decisions| API
+  Agent -->|after approval<br/>POST /findings/id/correction| API
+  API -->|correction journal<br/>key corr-findingId| PG
+  API -->|ledger.reconciliation.proposed / decided| Kafka
 ```
 
 What exists today:
@@ -34,10 +35,13 @@ What exists today:
 - `GET /accounts/{code}/balance` reads the stored `account_balance` row. It does not add up postings. An unknown code returns 404 `NOT_FOUND`.
 - `GET /transactions/{id}` returns one stored journal: `transactionId`, `externalRef`, `occurredAt`, `correctsFindingId`, and its postings (debits first, then by account code). It never returns the description. An unknown id is 404 `NOT_FOUND`; an id that is not a UUID is 400 `MALFORMED_REQUEST`.
 - `GET /reconcile/snapshot` returns everything the scanner reads in one read-only, `REPEATABLE READ` transaction: every stored `account_balance` row, every journal with its postings, and every source document. See [Reconciliation snapshot](#reconciliation-snapshot).
+- `POST /findings` stores a scanner finding as `PROPOSED` and writes a `ledger.reconciliation.proposed` outbox event. `GET /findings/{id}` reads it back without the rationale or the evidence figures.
+- `POST /findings/{id}/decisions` records `APPROVED` or `REJECTED` with the person's name, once; a second decision is 409 `DECISION_CONFLICT`. It writes a `ledger.reconciliation.decided` event and never a journal.
+- `POST /findings/{id}/correction` applies an approved finding. The body is ignored. See [Approval gate](#approval-gate).
 - `GET /actuator/health/readiness` is up after Flyway has migrated.
-- `agent/` is a Python 3.12 package (`ledgerpilot_agent`, managed with `uv`) with an `httpx` `LedgerClient`, the deterministic scanner, and a CLI: `python -m ledgerpilot_agent balance 1100`, `snapshot`, and `scan`.
+- `agent/` is a Python 3.12 package (`ledgerpilot_agent`, managed with `uv`) with an `httpx` `LedgerClient`, the deterministic scanner, a LangGraph graph, and a CLI: `python -m ledgerpilot_agent balance 1100`, `snapshot`, `scan`, `run`, `decide`, and `resume`.
 
-What is planned, and not built yet: finding and decision endpoints, a LangGraph graph that pauses for a reviewer, reconciliation events on Kafka (`ledger.reconciliation.proposed` / `decided`), and a cloud path for the agent API.
+What is planned, and not built yet: a model behind the explanation step with a faithfulness check, guardrail evals in CI, a one-page approval UI, and a cloud path for the agent API.
 
 ### Data model
 
@@ -73,7 +77,7 @@ One line of a journal. `amount_minor` must be `> 0`. `currency` is `char(3)`. In
 
 #### `account_balance`
 
-A cached running sum per account (`debit_minor`, `credit_minor`). It is updated in the same database transaction as the postings. It is not the source of truth: the planned scanner will compare this row to `sum(postings)` and raise `BALANCE_DRIFT` when they disagree. `GET /accounts/{code}/balance` reads this row.
+A cached running sum per account (`debit_minor`, `credit_minor`). It is updated in the same database transaction as the postings. It is not the source of truth: the scanner compares this row to `sum(postings)` and raise `BALANCE_DRIFT` when they disagree. `GET /accounts/{code}/balance` reads this row.
 
 #### `idempotency_record`
 
@@ -183,7 +187,7 @@ From `ledger-api/`:
 mvn -B test
 ```
 
-Surefire runs both `*Test.java` and `*IT.java`. That command should report 20 tests: `RequestHasherTest` (4), `LedgerInvariantsTest` (7), `LedgerPostingIT` (3), `TransactionLookupIT` (3), `OutboxPublisherIT` (1), and `ReconcileSnapshotIT` (2).
+Surefire runs both `*Test.java` and `*IT.java`. That command should report 32 tests: `RequestHasherTest` (4), `LedgerInvariantsTest` (7), `LedgerPostingIT` (3), `TransactionLookupIT` (3), `OutboxPublisherIT` (1), `ReconcileSnapshotIT` (2), and `ApprovalGateIT` (12).
 
 GitHub Actions runs the same suite on every pull request and on pushes to `main` (`.github/workflows/ledger-api.yml`: JDK 21, `mvn -B verify`). Testcontainers uses the Docker engine that the `ubuntu-latest` runner already has.
 
@@ -192,6 +196,7 @@ GitHub Actions runs the same suite on every pull request and on pushes to `main`
 - `OutboxPublisherIT` is the only test that starts Kafka (Testcontainers `apache/kafka:4.4.0`, next to Postgres) and turns the poller on. It posts a journal, replays it, waits for the single outbox row to get `published_at`, then consumes `ledger.transactions.posted` and asserts exactly one record keyed by the transaction id, with the same `eventId` and no description. The other integration tests set `ledgerpilot.outbox.publisher.enabled=false` and assert the unpublished row in Postgres.
 - `ReconcileSnapshotIT` checks the empty ledger (7 chart balances, no journals, no sources), then posts one journal, inserts its source document, and bumps the 1100 cache by 500: the snapshot shows the bumped cache (25500, not 25000), the journal with its two postings, and the source document, and no key outside the allowlist.
 - `TransactionLookupIT` posts INV-1042 with the credit line first, then reads it back with `GET /transactions/{id}`: same id, ref, and timestamp, debit line first, no description anywhere in the body. It also pins the 404 for an unknown id and the 400 for an id that is not a UUID.
+- `ApprovalGateIT` boots the API on Postgres only. It proposes, decides, and corrects through HTTP: an approved `MISSING_ENTRY` posts one journal for the finding's amount on the finding's accounts under key `corr-{findingId}`, even though the client sent `amountMinor: 1` and its own `Idempotency-Key`; a reject writes nothing, correction is then 409 `FINDING_NOT_APPROVED`, and a second decision is 409 `DECISION_CONFLICT`; a `PROPOSED` finding cannot be corrected; a second correction posts nothing; `BALANCE_DRIFT` recomputes the stored row with no journal; `CURRENCY_MISMATCH` becomes `ACKNOWLEDGED`; `UNBALANCED_JOURNAL` gets its missing line on the original journal, and a wrong amount is 409 `REPAIR_AMOUNT`; `appendPosting` refuses every other type; evidence with free text is 400; a client cannot post under a `corr-` key; an unknown finding is 404.
 - `LedgerPostingIT` boots the API on a random port against a Testcontainers `postgres:16` container, using `@ServiceConnection` so the test does not use the `localhost:5432` URL in `application.yml`. The test class is not `@Transactional`. It covers: a balanced INV-1042 post returns 201 with no description in the body, writes 1 transaction, 2 postings, 1 idempotency row and 1 unpublished outbox row whose envelope names the transaction and has no description, and moves 1100 to debit 150000 and 4000 to credit 150000; a replay returns the identical body string and leaves those counts unchanged; an unbalanced post (credit 140000) returns 422 `UNBALANCED`, writes nothing, and leaves the key free for a later balanced post; the same key with a changed description returns 409 and does not change the stored description or the balances.
 
 `GET /accounts/{code}/balance` is exercised by the integration test. A Docker Desktop (or Engine) install is needed for Testcontainers. Compose is not required for `mvn test`.
@@ -203,7 +208,7 @@ uv sync
 uv run pytest
 ```
 
-`tests/test_tools.py` drives `LedgerClient` and the CLI through `httpx.MockTransport`, so no API has to run. `tests/test_scan.py` runs the scanner on `evals/fixtures/snapshot-v1.json`: one finding per closed type with the accounts and amount from `cases.yaml`, nothing citing c01–c03, closed type order, both figures on the amount and rounding findings, no pair finding on the b03 duplicates or a journal 1 unit over its source, the whole-account drift sum, determinism under reordering, no mutation of the input, and a `ValueError` for non-integer amounts or an unknown side. The `agent` workflow in GitHub Actions runs the same two commands.
+`tests/test_tools.py` drives `LedgerClient` and the CLI through `httpx.MockTransport`, so no API has to run. `tests/test_scan.py` runs the scanner on `evals/fixtures/snapshot-v1.json`: one finding per closed type with the accounts and amount from `cases.yaml`, nothing citing c01–c03, closed type order, both figures on the amount and rounding findings, no pair finding on the b03 duplicates or a journal 1 unit over its source, the whole-account drift sum, determinism under reordering, no mutation of the input, and a `ValueError` for non-integer amounts or an unknown side. `tests/test_apply_gate.py` runs the graph against a fake API with an in-memory checkpointer: a run stops before `apply` with ten proposals and no correction; resuming without an approval corrects nothing; writing `decision: APPROVED` and `amountMinor: 1` into graph state corrects nothing; only the finding the API reports as `APPROVED` is corrected, with an empty `{}` body; re-running `apply` does not correct twice; the CLI `run` / `decide` / `resume` path works through a SQLite checkpoint. The `agent` workflow in GitHub Actions runs the same two commands.
 
 ### Reconciliation snapshot
 
@@ -251,9 +256,9 @@ Every file uses fixed ids (`10000000-…` for journals, `20000000-…` for sourc
 
 ### Reconciliation agent
 
-The HTTP client, the CLI, and the scanner (`scan.py`) exist today. The graph, the explanation step, and the correction path are the build plan in [docs/PLAN.md](docs/PLAN.md).
+The HTTP client, the CLI, the scanner (`scan.py`), and the graph (`graph.py`) exist today. The explanation step uses a fixed template until a model is plugged into `model.py`.
 
-The agent will be a Python 3.12 package (`ledgerpilot_agent`) driven by LangGraph:
+The agent is a Python 3.12 package (`ledgerpilot_agent`) driven by LangGraph:
 
 ```text
 load_snapshot → scan → explain → propose → (human approval interrupt) → apply → summarize
@@ -294,13 +299,32 @@ uv run python -m ledgerpilot_agent scan --file evals/fixtures/snapshot-v1.json
 
 Without `--file` it scans the live `GET /reconcile/snapshot`.
 
-The model will only write a short explanation of a finding the scanner already produced. It will not add findings or supply an amount that gets posted. If the model call fails, is blocked by a guardrail, or mentions an amount that is not the finding's amount, a fixed template is stored instead, so a model outage cannot hide a real break.
+`explain` asks a model for one line of rationale per finding and nothing else. It cannot add findings or supply an amount that gets posted. If there is no model, the call fails, or it returns nothing, the template `"{type} on {codes} for {amountMinor} {currency}"` is stored instead, so a model outage cannot hide a real break. Today the default is the template; checking a model's text against the finding's amount is planned with the model.
 
-`propose` will insert `PROPOSED` findings and then interrupt. Nothing is posted at that step. A person approves or rejects each finding. On resume, `apply` will read those decisions from the database, not from the resume payload. For each `APPROVED` finding it will call `POST /findings/{id}/correction` with idempotency key `corr-{findingId}`. The server, not the model, will build the repair from the finding type and the scanner's `amount_minor`.
+`propose` posts each finding to `POST /findings` as `PROPOSED`. The graph is compiled with `interrupt_before=["apply"]`, so every run stops there with nothing posted. A person approves or rejects each finding through the API. On resume, `apply` asks `GET /findings/{id}` for each status and acts only on `APPROVED`; a `decision` or `amountMinor` written into graph state is never read. For each approved finding it calls `POST /findings/{id}/correction` with an empty body. The server, not the agent, builds the repair from the stored finding.
 
-Most repairs are a new journal that leaves history in place. Two exceptions are named by the scanner: `BALANCE_DRIFT` recomputes the balance row from postings (a new journal would change the books to match a bad cache); `UNBALANCED_JOURNAL` appends the missing posting on the original journal. `CURRENCY_MISMATCH` posts nothing and becomes `ACKNOWLEDGED` (inventing an FX rate is out of scope). A reject writes nothing. A second apply is a no-op because the status is already `CORRECTED` or `ACKNOWLEDGED`.
+### Approval gate
 
-Evals use the 10 seeded bugs (b01–b10) and 3 clean events (c01–c03) above. Scanner tests (`agent/tests/test_scan.py`, no model, no database) run on the committed snapshot fixture and check each finding's type, accounts, and amount against `cases.yaml`: today they find all 10 and raise nothing on the clean events. A faithfulness scorer will check that a model rationale mentions the finding type, the account codes, and the repair amount, and that no other long number remains. CI guardrail tests (week 3, GitHub Actions, no cloud credentials) will assert that a correction is posted only after approval, and only for the scanner's delta. A live Bedrock run will be dispatch-only and not a merge gate. There is no LLM-as-judge.
+The correction endpoint reads nothing from the request. `CorrectionFacade` (not transactional, like `IdempotencyFacade`) calls `CorrectionService.applyApproved`, which locks the finding row `FOR UPDATE`, refuses anything that is not `APPROVED` with 409 `FINDING_NOT_APPROVED`, re-checks the finding against the books, and writes the repair, the finding's new status, and its outbox event in one transaction. A journal repair goes through the same `LedgerService` path as `POST /transactions`, under idempotency key and description `corr-{findingId}`, dated at the decision, with `corrects_finding_id` set, and returns 201 with the stored body. If two applies race, the loser hits the `corr-{findingId}` unique key, rolls back, and gets the winner's stored response. A client cannot post `POST /transactions` under a `corr-` key (400).
+
+| Type | Repair | Status |
+| --- | --- | --- |
+| `MISSING_ENTRY` | New journal: debit `accountCodes[0]`, credit `accountCodes[1]`, the finding amount. | 201, `CORRECTED` |
+| `DUPLICATE_EVENT` | Reverse the later of the duplicate journals line by line; its debits must equal the finding amount. | 201, `CORRECTED` |
+| `AMOUNT_MISMATCH` | The gap between the journal and its source must equal the finding amount. Overstated: credit it back; understated: post the rest in source direction. | 201, `CORRECTED` |
+| `WRONG_ACCOUNT` | Reclass the amount: debit the source account, credit the one used. More than one wrong account is 422 `REPAIR_NOT_READY`. | 201, `CORRECTED` |
+| `SWAPPED_SIDES` | Source direction for the finding amount (already twice the event). | 201, `CORRECTED` |
+| `ROUNDING_GAP` | Source direction for 1 minor unit. | 201, `CORRECTED` |
+| `SUSPENSE_BALANCE` | Clear 9999 against 3000 on whichever side 9999 nets to; the net must equal the finding amount. | 201, `CORRECTED` |
+| `BALANCE_DRIFT` | Recompute the stored `account_balance` row from postings. No journal. | 200, `CORRECTED` |
+| `UNBALANCED_JOURNAL` | Append the missing line to the original journal (`LedgerRepository.appendPosting`, which refuses every other type). The gap must equal the finding amount. | 200, `CORRECTED` |
+| `CURRENCY_MISMATCH` | Nothing posted. | 200, `ACKNOWLEDGED` |
+
+A figure that no longer matches the books is 409 `REPAIR_AMOUNT` and nothing is written; the finding stays `APPROVED`.
+
+Most repairs are a new journal that leaves history in place. Two exceptions are named by the scanner: `BALANCE_DRIFT` recomputes the balance row from postings (a new journal would change the books to match a bad cache); `UNBALANCED_JOURNAL` appends the missing posting on the original journal. `CURRENCY_MISMATCH` posts nothing and becomes `ACKNOWLEDGED` (inventing an FX rate is out of scope). A reject writes nothing. A second apply posts nothing: the status is already `CORRECTED` or `ACKNOWLEDGED`, so it is 409 `FINDING_NOT_APPROVED`.
+
+Evals use the 10 seeded bugs (b01–b10) and 3 clean events (c01–c03) above. Scanner tests (`agent/tests/test_scan.py`, no model, no database) run on the committed snapshot fixture and check each finding's type, accounts, and amount against `cases.yaml`: today they find all 10 and raise nothing on the clean events. `ApprovalGateIT` and `test_apply_gate.py` already check that nothing is corrected without an approval and that the client cannot set the amount. A faithfulness scorer will check that a model rationale mentions the finding type, the account codes, and the repair amount, and that no other long number remains. CI guardrail tests (week 3, GitHub Actions, no cloud credentials) will assert that a correction is posted only after approval, and only for the scanner's delta. A live Bedrock run will be dispatch-only and not a merge gate. There is no LLM-as-judge.
 
 Week 3 will deploy the **agent API**, not the ledger. The ledger stays on Compose. The planned AWS cut is a SAM stack: a Python Lambda, an HTTP API, DynamoDB tables for findings and runs, Amazon Bedrock plus a Guardrail (PII filters and a denied topic for posting without approval), and IAM scoped to those resource ARNs (`InvokeModel` / `Converse`, `ApplyGuardrail`, DynamoDB item operations, and that function's log group). No `*` resource, no VPC, no RDS in December. The recorded demo uses the local path, where an approval posts a real correcting journal. The cloud path explains findings and records approvals; it does not write to Postgres.
 
@@ -319,7 +343,10 @@ ledgerpilot/
 │   │   ├── dataset/v1/cases.yaml   # expected finding per seeded case
 │   │   └── fixtures/snapshot-v1.json  # snapshot of the seeded ledger
 │   ├── src/ledgerpilot_agent/
-│   │   ├── cli.py              # python -m ledgerpilot_agent balance|snapshot|scan
+│   │   ├── cli.py              # balance|snapshot|scan|run|decide|resume
+│   │   ├── explain.py          # rationale with template fallback
+│   │   ├── graph.py            # LangGraph, interrupt before apply
+│   │   ├── model.py            # model seam and StubModel
 │   │   ├── scan.py             # the ten deterministic checks
 │   │   └── tools.py            # LedgerClient (httpx)
 │   └── tests/
@@ -339,6 +366,7 @@ ledgerpilot/
         │   ├── LedgerApplication.java
         │   ├── account/        # account lookup and stored balance
         │   ├── api/            # controllers, error body, Jackson config
+        │   ├── finding/        # findings, decisions, corrections
         │   ├── idempotency/    # facade, hasher, stored response
         │   ├── ledger/         # command, invariants, posting service, journal lookup
         │   ├── outbox/         # outbox rows, Kafka poller, event envelope
@@ -351,6 +379,7 @@ ledgerpilot/
         │       └── V3__source_document_and_finding.sql
         ├── main/resources/db/seed/   # b01–b10, c01–c03; loaded by the reset script only
         └── test/java/dev/mounir/ledgerpilot/
+            ├── finding/ApprovalGateIT.java
             ├── idempotency/RequestHasherTest.java
             ├── ledger/
             │   ├── LedgerInvariantsTest.java
@@ -360,7 +389,7 @@ ledgerpilot/
             └── reconcile/ReconcileSnapshotIT.java
 ```
 
-Planned, not present yet: the graph, explanation step, and faithfulness evals inside `agent/`, `ui/index.html`, and `infra/aws/template.yaml`.
+Planned, not present yet: a model client and faithfulness evals inside `agent/`, `ui/index.html`, and `infra/aws/template.yaml`.
 
 ## Run
 
@@ -635,18 +664,58 @@ cd ..
 
 1100's stored debit is 1240499: the 1239999 its postings add up to, plus b01's 500.
 
+### Review and correct
+
+Run the graph. It scans, proposes the ten findings, and stops before `apply`:
+
+```bash
+cd agent
+uv run python -m ledgerpilot_agent run --thread demo
+```
+
+It prints one line per finding (ids differ per run):
+
+```text
+{"findingId": "...", "type": "BALANCE_DRIFT", "accountCodes": ["1100"], "amountMinor": 500, "currency": "USD"}
+...
+{"findingId": "...", "type": "MISSING_ENTRY", "accountCodes": ["2000", "1000"], "amountMinor": 12000, "currency": "USD"}
+```
+
+Nothing is posted yet. Decide each one as yourself, then resume the thread:
+
+```bash
+uv run python -m ledgerpilot_agent decide <findingId> APPROVED --actor <your name>
+uv run python -m ledgerpilot_agent resume --thread demo
+cd ..
+```
+
+`resume` prints the outcome per finding and a summary. With all ten approved:
+
+```text
+{"proposed": 10, "CORRECTED": 9, "ACKNOWLEDGED": 1}
+```
+
+A rejected or undecided finding is reported with its status and left alone. The checkpoint is `agent/ledgerpilot-runs.sqlite` (ignored by git); `--db` moves it. Every correction journal is linked to its finding:
+
+```bash
+docker compose exec -T postgres psql -U ledger -d ledgerpilot -c \
+  "SELECT f.type, a.code, p.side, p.amount_minor FROM transaction t JOIN finding f ON f.id = t.corrects_finding_id JOIN posting p ON p.transaction_id = t.id JOIN account a ON a.id = p.account_id ORDER BY f.type, p.side DESC;"
+```
+
+After that, stored balances equal their postings and 9999 nets to zero. A fresh `scan` still lists the source-pair findings, because the scanner compares each source with its original journal and does not yet net correction journals against it.
+
 ```bash
 docker compose down
 ```
 
 ## Status
 
-The compose stack, schema, and posting API are public. The reconciliation agent, evals, and AWS deploy are still planned; they are not in this repository yet.
+The compose stack, the posting API with its Kafka outbox, the seeded cases, the scanner, and the approval gate with its LangGraph graph are public. Model explanations, guardrail evals in CI, the approval UI, and the AWS deploy are still planned.
 
 | When | What is public |
 | --- | --- |
 | Week of Nov 24, 2026 | Compose, schema, health, and the posting API (201, replay, 409, 422). `GET /transactions/{id}`, the `ledger-api` GitHub Actions workflow, and the Kafka outbox publisher followed. |
-| Week of Dec 1 | `source_document` and `finding` tables, `GET /reconcile/snapshot`, and the Python client. 10 seeded bugs and 3 clean controls with a reset script and a snapshot fixture, and the scanner (10/10 bugs, 0 findings on the clean controls). Planned: the approval gate, local evals. |
+| Week of Dec 1 | `source_document` and `finding` tables, `GET /reconcile/snapshot`, and the Python client. 10 seeded bugs and 3 clean controls with a reset script and a snapshot fixture, the scanner (10/10 bugs, 0 findings on the clean controls), and the approval gate: finding, decision, and correction endpoints and a LangGraph run that stops before `apply`. Planned: local evals. |
 | Week of Dec 8 | Planned: guardrail evals in GitHub Actions, Bedrock, a small AWS deploy, a one-page approval UI. |
 | Week of Dec 15 | Planned: demo video and this pilot plan filled in with measured results. |
 | January 2027 | Planned: Text2SQL (read-only), 30 seeded bugs, stretch deploy of the ledger. |
