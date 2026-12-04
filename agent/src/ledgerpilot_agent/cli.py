@@ -25,6 +25,19 @@ def main(argv: list[str] | None = None, client: LedgerClient | None = None) -> i
     scan_cmd = commands.add_parser("scan", help="run the deterministic checks and print one finding per line")
     scan_cmd.add_argument("--file", help="scan a saved snapshot JSON instead of calling the API")
 
+    run = commands.add_parser("run", help="scan, propose every finding, and stop before apply")
+    run.add_argument("--thread", required=True, help="thread id to resume later")
+    run.add_argument("--db", default="ledgerpilot-runs.sqlite", help="checkpoint file (default: %(default)s)")
+
+    resume = commands.add_parser("resume", help="apply approved findings on a stopped thread")
+    resume.add_argument("--thread", required=True)
+    resume.add_argument("--db", default="ledgerpilot-runs.sqlite")
+
+    decide = commands.add_parser("decide", help="record a decision on a finding, as the named person")
+    decide.add_argument("finding_id")
+    decide.add_argument("decision", choices=["APPROVED", "REJECTED"])
+    decide.add_argument("--actor", required=True)
+
     args = parser.parse_args(argv)
     own_client = client is None
     client = client or LedgerClient(base_url=args.api_url)
@@ -42,6 +55,10 @@ def main(argv: list[str] | None = None, client: LedgerClient | None = None) -> i
                 snapshot = client.get_snapshot()
             for finding in scan(snapshot):
                 print(json.dumps(finding.to_dict()))
+        elif args.command == "decide":
+            print(json.dumps(client.decide(args.finding_id, args.decision, args.actor)))
+        elif args.command in ("run", "resume"):
+            return _run_graph(client, args)
         return 0
     except LedgerApiError as error:
         print(f"ledger API error: {error}", file=sys.stderr)
@@ -52,3 +69,30 @@ def main(argv: list[str] | None = None, client: LedgerClient | None = None) -> i
     finally:
         if own_client:
             client.close()
+
+
+def _run_graph(client: LedgerClient, args: argparse.Namespace) -> int:
+    # Imported here so the read-only commands start without loading the graph runtime.
+    from langgraph.checkpoint.sqlite import SqliteSaver
+
+    from ledgerpilot_agent.graph import build_graph
+
+    config = {"configurable": {"thread_id": args.thread}}
+    with SqliteSaver.from_conn_string(args.db) as saver:
+        graph = build_graph(client, saver)
+        if args.command == "run":
+            state = graph.invoke({}, config)
+            for finding_id, finding in zip(state["proposed"], state["findings"], strict=True):
+                print(json.dumps({"findingId": finding_id, "type": finding["type"],
+                                  "accountCodes": finding["accountCodes"], "amountMinor": finding["amountMinor"],
+                                  "currency": finding["currency"]}))
+            print(f"stopped before apply; record decisions, then resume --thread {args.thread}", file=sys.stderr)
+            return 0
+        if graph.get_state(config).next != ("apply",):
+            print(f"thread {args.thread} is not waiting at apply", file=sys.stderr)
+            return 1
+        state = graph.invoke(None, config)
+        for row in state["applied"]:
+            print(json.dumps(row))
+        print(json.dumps(state["summary"]))
+        return 0
