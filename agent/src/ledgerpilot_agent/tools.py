@@ -1,7 +1,9 @@
-"""HTTP reads against the ledger API.
+"""HTTP calls against the ledger API.
 
 Only ids, account codes, sides, minor-unit amounts, currencies, and dates cross this boundary.
-The API never returns descriptions, and nothing here asks for them.
+The API never returns descriptions, and nothing here asks for them. The agent can propose a
+finding and ask for an approved one to be applied; it has no call that records a decision for
+itself, and the correction call sends no amount, account, or key.
 """
 
 from __future__ import annotations
@@ -47,6 +49,30 @@ class LedgerClient:
 
     def get_snapshot(self) -> dict[str, Any]:
         return self._get("/reconcile/snapshot")
+
+    def propose_finding(self, run_id: str, finding: dict[str, Any], rationale: str) -> dict[str, Any]:
+        body = {
+            "runId": run_id,
+            "type": finding["type"],
+            "accountCodes": finding["accountCodes"],
+            "amountMinor": finding["amountMinor"],
+            "currency": finding["currency"],
+            "evidence": finding["evidence"],
+            "rationale": rationale,
+        }
+        return _json_or_raise(self._http.post(self.base_url + "/findings", json=body))
+
+    def get_finding(self, finding_id: str) -> dict[str, Any]:
+        return self._get(f"/findings/{finding_id}")
+
+    def decide(self, finding_id: str, decision: str, actor: str) -> dict[str, Any]:
+        """For the CLI a person runs. The graph never calls this."""
+        body = {"decision": decision, "actor": actor}
+        return _json_or_raise(self._http.post(self.base_url + f"/findings/{finding_id}/decisions", json=body))
+
+    def correct(self, finding_id: str) -> dict[str, Any]:
+        # Empty body on purpose: the server builds the repair from the stored finding.
+        return _json_or_raise(self._http.post(self.base_url + f"/findings/{finding_id}/correction", json={}))
 
     def _get(self, path: str) -> dict[str, Any]:
         response = self._http.get(self.base_url + path)
