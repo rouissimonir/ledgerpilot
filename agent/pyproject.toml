@@ -1,0 +1,28 @@
+[project]
+name = "ledgerpilot-agent"
+version = "0.1.0"
+description = "Reconciliation agent for the LedgerPilot ledger API"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.28",
+]
+
+[project.scripts]
+ledgerpilot-agent = "ledgerpilot_agent.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ledgerpilot_agent"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
