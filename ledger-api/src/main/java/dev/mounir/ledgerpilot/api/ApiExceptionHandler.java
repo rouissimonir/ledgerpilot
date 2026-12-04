@@ -4,6 +4,7 @@ import dev.mounir.ledgerpilot.account.AccountNotFoundException;
 import dev.mounir.ledgerpilot.idempotency.IdempotencyConflictException;
 import dev.mounir.ledgerpilot.idempotency.MalformedRequestException;
 import dev.mounir.ledgerpilot.ledger.LedgerRejectedException;
+import dev.mounir.ledgerpilot.ledger.TransactionNotFoundException;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -28,6 +29,11 @@ public class ApiExceptionHandler {
 
     @ExceptionHandler(AccountNotFoundException.class)
     public ResponseEntity<ApiError> unknownAccount(AccountNotFoundException ex) {
+        return ResponseEntity.status(HttpStatus.NOT_FOUND).body(new ApiError("NOT_FOUND", ex.getMessage()));
+    }
+
+    @ExceptionHandler(TransactionNotFoundException.class)
+    public ResponseEntity<ApiError> unknownTransaction(TransactionNotFoundException ex) {
         return ResponseEntity.status(HttpStatus.NOT_FOUND).body(new ApiError("NOT_FOUND", ex.getMessage()));
     }
 
