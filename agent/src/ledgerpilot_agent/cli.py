@@ -8,6 +8,7 @@ import sys
 
 import httpx
 
+from ledgerpilot_agent.scan import scan
 from ledgerpilot_agent.tools import LedgerApiError, LedgerClient
 
 
@@ -21,6 +22,9 @@ def main(argv: list[str] | None = None, client: LedgerClient | None = None) -> i
 
     commands.add_parser("snapshot", help="print counts from GET /reconcile/snapshot")
 
+    scan_cmd = commands.add_parser("scan", help="run the deterministic checks and print one finding per line")
+    scan_cmd.add_argument("--file", help="scan a saved snapshot JSON instead of calling the API")
+
     args = parser.parse_args(argv)
     own_client = client is None
     client = client or LedgerClient(base_url=args.api_url)
@@ -30,6 +34,14 @@ def main(argv: list[str] | None = None, client: LedgerClient | None = None) -> i
         elif args.command == "snapshot":
             snapshot = client.get_snapshot()
             print(json.dumps({key: len(snapshot[key]) for key in ("balances", "transactions", "sourceDocuments")}))
+        elif args.command == "scan":
+            if args.file:
+                with open(args.file) as handle:
+                    snapshot = json.load(handle)
+            else:
+                snapshot = client.get_snapshot()
+            for finding in scan(snapshot):
+                print(json.dumps(finding.to_dict()))
         return 0
     except LedgerApiError as error:
         print(f"ledger API error: {error}", file=sys.stderr)
