@@ -10,7 +10,7 @@ The ledger API posts a balanced transaction and replays the same idempotency key
 
 ## How it works
 
-Week 1 of the plan is in the repository: a double-entry ledger API that posts a balanced journal, updates stored balances in the same database transaction, and replays a successful request under the same `Idempotency-Key`, plus an outbox that publishes each posted journal to Kafka. Persistence is `JdbcTemplate` and Flyway, not JPA. The reconciliation agent, snapshot endpoint, finding tables, and AWS deploy are planned and are not in this repository yet.
+Week 1 of the plan is in the repository: a double-entry ledger API that posts a balanced journal, updates stored balances in the same database transaction, and replays a successful request under the same `Idempotency-Key`, plus an outbox that publishes each posted journal to Kafka. Persistence is `JdbcTemplate` and Flyway, not JPA. Week 2 has started: the `source_document` and `finding` tables, a read-only `GET /reconcile/snapshot`, and a Python package (`agent/`) with an HTTP client and CLI. The scanner, the approval gate, and the AWS deploy are planned.
 
 ### Architecture
 
@@ -22,7 +22,7 @@ flowchart LR
   API --> PG[(Postgres 16)]
   API -->|outbox poller<br/>ledger.transactions.posted| Kafka[Kafka 4.4 KRaft]
 
-  Agent[Python agent<br/>planned] -->|GET /reconcile/snapshot| API
+  Agent[Python agent<br/>client today] -->|GET /reconcile/snapshot| API
   Agent -->|propose findings| Reviewer[Human reviewer]
   Reviewer -->|approve or reject| API
   API -->|correction journal<br/>key corr-findingId<br/>planned| PG
@@ -33,13 +33,15 @@ What exists today:
 - `POST /transactions` posts a balanced journal, or returns the stored 201 on a matching replay.
 - `GET /accounts/{code}/balance` reads the stored `account_balance` row. It does not add up postings. An unknown code returns 404 `NOT_FOUND`.
 - `GET /transactions/{id}` returns one stored journal: `transactionId`, `externalRef`, `occurredAt`, `correctsFindingId`, and its postings (debits first, then by account code). It never returns the description. An unknown id is 404 `NOT_FOUND`; an id that is not a UUID is 400 `MALFORMED_REQUEST`.
+- `GET /reconcile/snapshot` returns everything the scanner reads in one read-only, `REPEATABLE READ` transaction: every stored `account_balance` row, every journal with its postings, and every source document. See [Reconciliation snapshot](#reconciliation-snapshot).
 - `GET /actuator/health/readiness` is up after Flyway has migrated.
+- `agent/` is a Python 3.12 package (`ledgerpilot_agent`, managed with `uv`) with an `httpx` `LedgerClient` and a CLI: `python -m ledgerpilot_agent balance 1100` and `python -m ledgerpilot_agent snapshot`.
 
-What is planned, and not built yet: `GET /reconcile/snapshot`, finding and decision endpoints, a Python agent that scans the snapshot and pauses for a reviewer, reconciliation events on Kafka (`ledger.reconciliation.proposed` / `decided`), and a cloud path for the agent API.
+What is planned, and not built yet: finding and decision endpoints, the scanner and a LangGraph graph that pauses for a reviewer, reconciliation events on Kafka (`ledger.reconciliation.proposed` / `decided`), and a cloud path for the agent API.
 
 ### Data model
 
-Flyway migration `V1__init.sql` creates six tables. `V2__seed_chart.sql` loads the chart of accounts and a zero `account_balance` row for each account. That zero row has to exist: a later `SELECT ... FOR UPDATE` locks those rows, and a missing row would mean the lock did nothing.
+Flyway migration `V1__init.sql` creates six tables, and `V3__source_document_and_finding.sql` adds the two reconciliation tables. `V2__seed_chart.sql` loads the chart of accounts and a zero `account_balance` row for each account. That zero row has to exist: a later `SELECT ... FOR UPDATE` locks those rows, and a missing row would mean the lock did nothing.
 
 Money is an integer count of minor units (`amount_minor` / `amountMinor`, Java `long`, Postgres `bigint`). $1,500.00 is `150000`. The API never uses `double` or `BigDecimal`, and Jackson rejects a float or a string for `amountMinor` (400 `MALFORMED_REQUEST`). Amounts on a posting must be greater than zero. Direction lives in `side` (`DEBIT` or `CREDIT`), not in the sign of the amount. A debit adds to `debit_minor`; a credit adds to `credit_minor`. Both columns are running sums, not a single net.
 
@@ -63,7 +65,7 @@ Seeded accounts:
 
 #### `transaction`
 
-One journal entry. `idempotency_key` is unique and stores the key from a successful post. `external_ref` is indexed and not unique; duplicates are allowed on purpose so a later seed can create a `DUPLICATE_EVENT` bug. `description` is stored, never returned on the API, and never logged. `occurred_at` comes from the request. `created_at` is set by the database. `corrects_finding_id` is reserved for agent corrections and is unused today (no foreign key until findings exist).
+One journal entry. `idempotency_key` is unique and stores the key from a successful post. `external_ref` is indexed and not unique; duplicates are allowed on purpose so a later seed can create a `DUPLICATE_EVENT` bug. `description` is stored, never returned on the API, and never logged. `occurred_at` comes from the request. `created_at` is set by the database. `corrects_finding_id` is set only on correction journals; V3 adds its foreign key to `finding`.
 
 #### `posting`
 
@@ -76,6 +78,14 @@ A cached running sum per account (`debit_minor`, `credit_minor`). It is updated 
 #### `idempotency_record`
 
 One row per successful post. `key` is the primary key. `request_hash` is a 64-character SHA-256 hex digest of the canonical request. `response_code` and `response_body` (jsonb) are the stored 201. A replay returns those stored bytes and writes nothing.
+
+#### `source_document`
+
+The other side of the reconciliation: one row per economic event the business believes happened. `external_ref` is unique and is the join key to `transaction.external_ref`. `expected_amount_minor` (> 0), `currency`, `debit_account_code`, `credit_account_code`, and `issued_on` describe the journal that should exist. Nothing in the API writes it; seeds and, later, imports do.
+
+#### `finding`
+
+One break found by the scanner. `type` is one of the ten closed types below and `status` is `PROPOSED`, `APPROVED`, `REJECTED`, `CORRECTED`, or `ACKNOWLEDGED` (both `TEXT` plus `CHECK`, like V1). `account_codes` is a `text[]`, `amount_minor` (> 0) is the repair size, `evidence` is `jsonb` of transaction and source-document ids, `rationale` is the reviewer-facing text, `decision_actor` / `decided_at` record the human decision, and `correction_transaction_id` points at the correcting journal. `finding.correction_transaction_id` and `transaction.corrects_finding_id` reference each other, so the finding row exists first and the journal is linked afterwards.
 
 #### `outbox`
 
@@ -173,21 +183,51 @@ From `ledger-api/`:
 mvn -B test
 ```
 
-Surefire runs both `*Test.java` and `*IT.java`. That command should report 18 tests: `RequestHasherTest` (4), `LedgerInvariantsTest` (7), `LedgerPostingIT` (3), `TransactionLookupIT` (3), and `OutboxPublisherIT` (1).
+Surefire runs both `*Test.java` and `*IT.java`. That command should report 20 tests: `RequestHasherTest` (4), `LedgerInvariantsTest` (7), `LedgerPostingIT` (3), `TransactionLookupIT` (3), `OutboxPublisherIT` (1), and `ReconcileSnapshotIT` (2).
 
 GitHub Actions runs the same suite on every pull request and on pushes to `main` (`.github/workflows/ledger-api.yml`: JDK 21, `mvn -B verify`). Testcontainers uses the Docker engine that the `ubuntu-latest` runner already has.
 
 - `RequestHasherTest` is a unit test with no Spring context. It pins the SHA-256 digest of the sample INV-1042 invoice, checks that reversed postings produce the same digest, checks that an offset timestamp matching `2026-11-24T08:00:00Z` hashes the same, and pins a different digest when `externalRef` is null.
 - `LedgerInvariantsTest` is also a unit test. It accepts one balanced invoice and has one failure case for each 422 code: posting count (one line, and nine lines), a zero amount, an unknown account, mixed USD/EUR, unequal debit and credit, and an `amountMinor` sum that overflows `long`.
 - `OutboxPublisherIT` is the only test that starts Kafka (Testcontainers `apache/kafka:4.4.0`, next to Postgres) and turns the poller on. It posts a journal, replays it, waits for the single outbox row to get `published_at`, then consumes `ledger.transactions.posted` and asserts exactly one record keyed by the transaction id, with the same `eventId` and no description. The other integration tests set `ledgerpilot.outbox.publisher.enabled=false` and assert the unpublished row in Postgres.
+- `ReconcileSnapshotIT` checks the empty ledger (7 chart balances, no journals, no sources), then posts one journal, inserts its source document, and bumps the 1100 cache by 500: the snapshot shows the bumped cache (25500, not 25000), the journal with its two postings, and the source document, and no key outside the allowlist.
 - `TransactionLookupIT` posts INV-1042 with the credit line first, then reads it back with `GET /transactions/{id}`: same id, ref, and timestamp, debit line first, no description anywhere in the body. It also pins the 404 for an unknown id and the 400 for an id that is not a UUID.
 - `LedgerPostingIT` boots the API on a random port against a Testcontainers `postgres:16` container, using `@ServiceConnection` so the test does not use the `localhost:5432` URL in `application.yml`. The test class is not `@Transactional`. It covers: a balanced INV-1042 post returns 201 with no description in the body, writes 1 transaction, 2 postings, 1 idempotency row and 1 unpublished outbox row whose envelope names the transaction and has no description, and moves 1100 to debit 150000 and 4000 to credit 150000; a replay returns the identical body string and leaves those counts unchanged; an unbalanced post (credit 140000) returns 422 `UNBALANCED`, writes nothing, and leaves the key free for a later balanced post; the same key with a changed description returns 409 and does not change the stored description or the balances.
 
 `GET /accounts/{code}/balance` is exercised by the integration test. A Docker Desktop (or Engine) install is needed for Testcontainers. Compose is not required for `mvn test`.
 
-### Reconciliation agent (planned)
+From `agent/` (Python 3.12, [uv](https://docs.astral.sh/uv/)):
 
-Nothing in this section exists in the repository yet. The shape below is the build plan in [docs/PLAN.md](docs/PLAN.md).
+```bash
+uv sync
+uv run pytest
+```
+
+`tests/test_tools.py` drives `LedgerClient` and the CLI through `httpx.MockTransport`, so no API has to run. The `agent` workflow in GitHub Actions runs the same two commands.
+
+### Reconciliation snapshot
+
+`GET /reconcile/snapshot` is the only read the scanner needs. It has exactly three keys:
+
+```json
+{
+  "balances": [{"accountCode": "1100", "debitMinor": 150000, "creditMinor": 0}],
+  "transactions": [{
+    "transactionId": "…", "externalRef": "INV-1042", "occurredAt": "2026-11-24T08:00:00Z",
+    "postings": [{"accountCode": "1100", "side": "DEBIT", "amountMinor": 150000, "currency": "USD"}]
+  }],
+  "sourceDocuments": [{
+    "id": "…", "externalRef": "INV-1042", "expectedAmountMinor": 150000, "currency": "USD",
+    "debitAccountCode": "1100", "creditAccountCode": "4000", "issuedOn": "2026-11-24"
+  }]
+}
+```
+
+`balances` is the stored cache, ordered by account code, not a recomputed sum: the drift check needs the cache as stored. `transactions` are ordered by `occurredAt` then id, and postings inside each are debits first, then by account code. `sourceDocuments` are ordered by `externalRef`. No description, account name, idempotency key, or finding text is selected, and `ReconcileSnapshotIT` fails if any key outside that list appears.
+
+### Reconciliation agent
+
+Only the HTTP client and CLI in `agent/` exist today. The rest of this section is the build plan in [docs/PLAN.md](docs/PLAN.md).
 
 The agent will be a Python 3.12 package (`ledgerpilot_agent`) driven by LangGraph:
 
@@ -195,7 +235,7 @@ The agent will be a Python 3.12 package (`ledgerpilot_agent`) driven by LangGrap
 load_snapshot → scan → explain → propose → (human approval interrupt) → apply → summarize
 ```
 
-`load_snapshot` will call `GET /reconcile/snapshot`. That endpoint will return stored balances, postings, and source documents: ids, account codes, sides, amounts, currencies, and timestamps. It will not return descriptions, account names, or idempotency keys. The snapshot plus a new `run_id` is the state the scanner sees.
+`load_snapshot` calls `GET /reconcile/snapshot` through `LedgerClient.get_snapshot()`. The snapshot plus a new `run_id` is the state the scanner sees.
 
 `scan` will be pure functions, one per finding type. It will not call the model. The ten types, one seeded bug each:
 
@@ -228,7 +268,15 @@ Week 3 will deploy the **agent API**, not the ledger. The ledger stays on Compos
 ledgerpilot/
 ├── README.md
 ├── .github/workflows/
+│   ├── agent.yml               # uv sync + pytest on pull requests and main
 │   └── ledger-api.yml          # mvn -B verify on pull requests and main
+├── agent/                      # Python 3.12, uv
+│   ├── pyproject.toml
+│   ├── uv.lock
+│   ├── src/ledgerpilot_agent/
+│   │   ├── cli.py              # python -m ledgerpilot_agent balance|snapshot
+│   │   └── tools.py            # LedgerClient (httpx)
+│   └── tests/
 ├── docker-compose.yml          # Postgres 16, Kafka 4.4 KRaft, ledger-api
 ├── docs/
 │   ├── PLAN.md                 # build plan and day-by-day checklist
@@ -243,22 +291,25 @@ ledgerpilot/
         │   ├── api/            # controllers, error body, Jackson config
         │   ├── idempotency/    # facade, hasher, stored response
         │   ├── ledger/         # command, invariants, posting service, journal lookup
-        │   └── outbox/         # outbox rows, Kafka poller, event envelope
+        │   ├── outbox/         # outbox rows, Kafka poller, event envelope
+        │   └── reconcile/      # read-only snapshot for the scanner
         ├── main/resources/
         │   ├── application.yml
         │   └── db/migration/
         │       ├── V1__init.sql
-        │       └── V2__seed_chart.sql
+        │       ├── V2__seed_chart.sql
+        │       └── V3__source_document_and_finding.sql
         └── test/java/dev/mounir/ledgerpilot/
             ├── idempotency/RequestHasherTest.java
             ├── ledger/
             │   ├── LedgerInvariantsTest.java
             │   ├── LedgerPostingIT.java
             │   └── TransactionLookupIT.java
-            └── outbox/OutboxPublisherIT.java
+            ├── outbox/OutboxPublisherIT.java
+            └── reconcile/ReconcileSnapshotIT.java
 ```
 
-Planned directories, not present yet: `agent/` (LangGraph, scanner, evals), `ui/index.html`, and `infra/aws/template.yaml`.
+Planned, not present yet: the scanner, graph, and evals inside `agent/`, `ui/index.html`, and `infra/aws/template.yaml`.
 
 ## Run
 
@@ -475,6 +526,32 @@ docker compose exec -T kafka /opt/kafka/bin/kafka-console-consumer.sh \
 
 The key is the transaction id, and the value is the envelope above (Postgres `jsonb` may print its keys in another order). The consumer stops after 8 seconds of silence and prints a `TimeoutException` and `Processed a total of 1 messages`; that is expected.
 
+The reconciliation snapshot now holds that one journal, the seven balance rows, and no source documents:
+
+```bash
+curl -sS http://localhost:8080/reconcile/snapshot
+```
+
+```json
+{"balances":[{"accountCode":"1000","debitMinor":0,"creditMinor":0},{"accountCode":"1100","debitMinor":150000,"creditMinor":0},{"accountCode":"2000","debitMinor":0,"creditMinor":0},{"accountCode":"3000","debitMinor":0,"creditMinor":0},{"accountCode":"4000","debitMinor":0,"creditMinor":150000},{"accountCode":"5000","debitMinor":0,"creditMinor":0},{"accountCode":"9999","debitMinor":0,"creditMinor":0}],"transactions":[{"transactionId":"5bc7823c-3a30-4e33-9c94-916da038fa60","externalRef":"INV-1042","occurredAt":"2026-11-24T08:00:00Z","postings":[{"accountCode":"1100","side":"DEBIT","amountMinor":150000,"currency":"USD"},{"accountCode":"4000","side":"CREDIT","amountMinor":150000,"currency":"USD"}]}],"sourceDocuments":[]}
+```
+
+The same reads from the Python client:
+
+```bash
+cd agent
+uv run python -m ledgerpilot_agent balance 1100
+uv run python -m ledgerpilot_agent snapshot
+cd ..
+```
+
+```text
+{"accountCode": "1100", "debitMinor": 150000, "creditMinor": 0}
+{"balances": 7, "transactions": 1, "sourceDocuments": 0}
+```
+
+An unknown code prints `ledger API error: 404 NOT_FOUND: unknown account` and exits 1.
+
 The `inv-1042*.json` files are scratch in the current directory.
 
 ```bash
@@ -488,7 +565,7 @@ The compose stack, schema, and posting API are public. The reconciliation agent,
 | When | What is public |
 | --- | --- |
 | Week of Nov 24, 2026 | Compose, schema, health, and the posting API (201, replay, 409, 422). `GET /transactions/{id}`, the `ledger-api` GitHub Actions workflow, and the Kafka outbox publisher followed. |
-| Week of Dec 1 | Planned: reconciliation agent, 10 seeded bugs, local evals. |
+| Week of Dec 1 | `source_document` and `finding` tables, `GET /reconcile/snapshot`, and the Python client. Planned: 10 seeded bugs, the scanner, the approval gate, local evals. |
 | Week of Dec 8 | Planned: guardrail evals in GitHub Actions, Bedrock, a small AWS deploy, a one-page approval UI. |
 | Week of Dec 15 | Planned: demo video and this pilot plan filled in with measured results. |
 | January 2027 | Planned: Text2SQL (read-only), 30 seeded bugs, stretch deploy of the ledger. |
