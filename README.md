@@ -6,21 +6,21 @@ LedgerPilot is a small double-entry ledger (Spring Boot, Postgres, Kafka). A Pyt
 
 A deterministic scanner will find the breaks. The model will write the explanation a reviewer reads. The API will post a correction only after a human approves that finding, and only for the scanner's delta.
 
-The ledger API posts a balanced transaction and replays the same idempotency key. Spring Boot 3 on Java 21, Flyway schema, Postgres 16, and Kafka (KRaft). The API does not publish to Kafka yet. The build schedule is in [docs/PLAN.md](docs/PLAN.md).
+The ledger API posts a balanced transaction and replays the same idempotency key. Spring Boot 3 on Java 21, Flyway schema, Postgres 16, and Kafka (KRaft). Every posted journal also writes an outbox event in the same database transaction, and a poller publishes it to Kafka. The build schedule is in [docs/PLAN.md](docs/PLAN.md).
 
 ## How it works
 
-Week 1 of the plan is in the repository: a double-entry ledger API that posts a balanced journal, updates stored balances in the same database transaction, and replays a successful request under the same `Idempotency-Key`. Persistence is `JdbcTemplate` and Flyway, not JPA. The reconciliation agent, snapshot endpoint, finding tables, outbox publisher, and AWS deploy are planned and are not in this repository yet.
+Week 1 of the plan is in the repository: a double-entry ledger API that posts a balanced journal, updates stored balances in the same database transaction, and replays a successful request under the same `Idempotency-Key`, plus an outbox that publishes each posted journal to Kafka. Persistence is `JdbcTemplate` and Flyway, not JPA. The reconciliation agent, snapshot endpoint, finding tables, and AWS deploy are planned and are not in this repository yet.
 
 ### Architecture
 
-`docker compose` starts three services. The API talks only to Postgres. Kafka is up so its address stays fixed; the API does not connect to it and does not write the `outbox` table.
+`docker compose` starts three services. Requests are served from Postgres only. Kafka receives events from the outbox poller: the API never calls Kafka inside a request, so a broker outage does not fail a post; the event waits in `outbox` until the broker is back.
 
 ```mermaid
 flowchart LR
   Client[HTTP client] --> API[ledger-api<br/>Spring Boot 3, Java 21]
   API --> PG[(Postgres 16)]
-  Kafka[Kafka 4.4 KRaft] -.->|listening;<br/>API does not publish yet| API
+  API -->|outbox poller<br/>ledger.transactions.posted| Kafka[Kafka 4.4 KRaft]
 
   Agent[Python agent<br/>planned] -->|GET /reconcile/snapshot| API
   Agent -->|propose findings| Reviewer[Human reviewer]
@@ -35,7 +35,7 @@ What exists today:
 - `GET /transactions/{id}` returns one stored journal: `transactionId`, `externalRef`, `occurredAt`, `correctsFindingId`, and its postings (debits first, then by account code). It never returns the description. An unknown id is 404 `NOT_FOUND`; an id that is not a UUID is 400 `MALFORMED_REQUEST`.
 - `GET /actuator/health/readiness` is up after Flyway has migrated.
 
-What is planned, and not built yet: `GET /reconcile/snapshot`, finding and decision endpoints, a Python agent that scans the snapshot and pauses for a reviewer, an outbox poller that publishes to Kafka, and a cloud path for the agent API.
+What is planned, and not built yet: `GET /reconcile/snapshot`, finding and decision endpoints, a Python agent that scans the snapshot and pauses for a reviewer, reconciliation events on Kafka (`ledger.reconciliation.proposed` / `decided`), and a cloud path for the agent API.
 
 ### Data model
 
@@ -79,7 +79,15 @@ One row per successful post. `key` is the primary key. `request_hash` is a 64-ch
 
 #### `outbox`
 
-Prepared for a later publisher (`topic`, `aggregate_id`, `payload`, `created_at`, `published_at`). The table exists and stays empty. There is no writer and no Kafka poller yet.
+One row per event to publish (`id` is also the `eventId`, `topic`, `aggregate_id`, `payload`, `created_at`, `published_at`). `LedgerService.post` inserts one row for every successful post, inside the same database transaction as the journal, so an event exists if and only if the journal committed. A replay or a 422 writes no row.
+
+`OutboxPublisher` runs every second (`@Scheduled`). It locks up to 100 unpublished rows with `FOR UPDATE SKIP LOCKED`, sends each to Kafka keyed by the transaction id, waits for the broker's acknowledgement, and only then sets `published_at`. Delivery is at-least-once: a crash between the send and the commit sends that event again, so consumers dedupe on `eventId`. A send failure rolls the batch back and the next tick retries it. Set `LEDGERPILOT_OUTBOX_PUBLISHER_ENABLED=false` (or `ledgerpilot.outbox.publisher.enabled=false`) to turn the poller off.
+
+Topic `ledger.transactions.posted`. The envelope carries ids, codes, sides, and minor units, never the description:
+
+```json
+{"eventId":"…","type":"ledger.transaction.posted","occurredAt":"2026-11-24T08:00:00Z","aggregateId":"<transactionId>","payload":{"transactionId":"<transactionId>","externalRef":"INV-1042","postings":[{"accountCode":"1100","side":"DEBIT","amountMinor":150000,"currency":"USD"},{"accountCode":"4000","side":"CREDIT","amountMinor":150000,"currency":"USD"}]}}
+```
 
 ### Posting a transaction
 
@@ -111,6 +119,7 @@ sequenceDiagram
       L->>DB: SELECT account_id ... ORDER BY account_id FOR UPDATE
       L->>DB: add debit/credit deltas
       L->>DB: insert idempotency_record (201 body)
+      L->>DB: insert outbox row (ledger.transactions.posted)
       L-->>C: 201
     end
   end
@@ -164,14 +173,15 @@ From `ledger-api/`:
 mvn -B test
 ```
 
-Surefire runs both `*Test.java` and `*IT.java`. That command should report 17 tests: `RequestHasherTest` (4), `LedgerInvariantsTest` (7), `LedgerPostingIT` (3), and `TransactionLookupIT` (3).
+Surefire runs both `*Test.java` and `*IT.java`. That command should report 18 tests: `RequestHasherTest` (4), `LedgerInvariantsTest` (7), `LedgerPostingIT` (3), `TransactionLookupIT` (3), and `OutboxPublisherIT` (1).
 
 GitHub Actions runs the same suite on every pull request and on pushes to `main` (`.github/workflows/ledger-api.yml`: JDK 21, `mvn -B verify`). Testcontainers uses the Docker engine that the `ubuntu-latest` runner already has.
 
 - `RequestHasherTest` is a unit test with no Spring context. It pins the SHA-256 digest of the sample INV-1042 invoice, checks that reversed postings produce the same digest, checks that an offset timestamp matching `2026-11-24T08:00:00Z` hashes the same, and pins a different digest when `externalRef` is null.
 - `LedgerInvariantsTest` is also a unit test. It accepts one balanced invoice and has one failure case for each 422 code: posting count (one line, and nine lines), a zero amount, an unknown account, mixed USD/EUR, unequal debit and credit, and an `amountMinor` sum that overflows `long`.
+- `OutboxPublisherIT` is the only test that starts Kafka (Testcontainers `apache/kafka:4.4.0`, next to Postgres) and turns the poller on. It posts a journal, replays it, waits for the single outbox row to get `published_at`, then consumes `ledger.transactions.posted` and asserts exactly one record keyed by the transaction id, with the same `eventId` and no description. The other integration tests set `ledgerpilot.outbox.publisher.enabled=false` and assert the unpublished row in Postgres.
 - `TransactionLookupIT` posts INV-1042 with the credit line first, then reads it back with `GET /transactions/{id}`: same id, ref, and timestamp, debit line first, no description anywhere in the body. It also pins the 404 for an unknown id and the 400 for an id that is not a UUID.
-- `LedgerPostingIT` boots the API on a random port against a Testcontainers `postgres:16` container, using `@ServiceConnection` so the test does not use the `localhost:5432` URL in `application.yml`. The test class is not `@Transactional`. It covers: a balanced INV-1042 post returns 201 with no description in the body, writes 1 transaction, 2 postings, 1 idempotency row and 0 outbox rows, and moves 1100 to debit 150000 and 4000 to credit 150000; a replay returns the identical body string and leaves those counts unchanged; an unbalanced post (credit 140000) returns 422 `UNBALANCED`, writes nothing, and leaves the key free for a later balanced post; the same key with a changed description returns 409 and does not change the stored description or the balances.
+- `LedgerPostingIT` boots the API on a random port against a Testcontainers `postgres:16` container, using `@ServiceConnection` so the test does not use the `localhost:5432` URL in `application.yml`. The test class is not `@Transactional`. It covers: a balanced INV-1042 post returns 201 with no description in the body, writes 1 transaction, 2 postings, 1 idempotency row and 1 unpublished outbox row whose envelope names the transaction and has no description, and moves 1100 to debit 150000 and 4000 to credit 150000; a replay returns the identical body string and leaves those counts unchanged; an unbalanced post (credit 140000) returns 422 `UNBALANCED`, writes nothing, and leaves the key free for a later balanced post; the same key with a changed description returns 409 and does not change the stored description or the balances.
 
 `GET /accounts/{code}/balance` is exercised by the integration test. A Docker Desktop (or Engine) install is needed for Testcontainers. Compose is not required for `mvn test`.
 
@@ -232,7 +242,8 @@ ledgerpilot/
         │   ├── account/        # account lookup and stored balance
         │   ├── api/            # controllers, error body, Jackson config
         │   ├── idempotency/    # facade, hasher, stored response
-        │   └── ledger/         # command, invariants, posting service, journal lookup
+        │   ├── ledger/         # command, invariants, posting service, journal lookup
+        │   └── outbox/         # outbox rows, Kafka poller, event envelope
         ├── main/resources/
         │   ├── application.yml
         │   └── db/migration/
@@ -240,10 +251,11 @@ ledgerpilot/
         │       └── V2__seed_chart.sql
         └── test/java/dev/mounir/ledgerpilot/
             ├── idempotency/RequestHasherTest.java
-            └── ledger/
-                ├── LedgerInvariantsTest.java
-                ├── LedgerPostingIT.java
-                └── TransactionLookupIT.java
+            ├── ledger/
+            │   ├── LedgerInvariantsTest.java
+            │   ├── LedgerPostingIT.java
+            │   └── TransactionLookupIT.java
+            └── outbox/OutboxPublisherIT.java
 ```
 
 Planned directories, not present yet: `agent/` (LangGraph, scanner, evals), `ui/index.html`, and `infra/aws/template.yaml`.
@@ -266,7 +278,7 @@ curl -sS http://localhost:8080/actuator/health/readiness
 {"status":"UP"}
 ```
 
-A ready payload means Flyway has migrated Postgres. Local demo credentials are user `ledger`, password `ledger`, database `ledgerpilot` on port 5432. Kafka listens on `localhost:9092`. The API does not publish to Kafka yet.
+A ready payload means Flyway has migrated Postgres. Local demo credentials are user `ledger`, password `ledger`, database `ledgerpilot` on port 5432. Kafka listens on `localhost:9092`; the API reaches it as `kafka:19092` inside Compose.
 
 Both balances start at zero:
 
@@ -443,15 +455,25 @@ The description is not in that body either.
 
 ```bash
 docker compose exec -T postgres psql -U ledger -d ledgerpilot -c \
-  "SELECT (SELECT count(*) FROM transaction) AS transactions, (SELECT count(*) FROM posting) AS postings, (SELECT count(*) FROM idempotency_record) AS idempotency_records, (SELECT count(*) FROM outbox) AS outbox;"
+  "SELECT (SELECT count(*) FROM transaction) AS transactions, (SELECT count(*) FROM posting) AS postings, (SELECT count(*) FROM idempotency_record) AS idempotency_records, (SELECT count(*) FROM outbox) AS outbox, (SELECT count(*) FROM outbox WHERE published_at IS NOT NULL) AS published;"
 ```
 
 ```text
- transactions | postings | idempotency_records | outbox 
---------------+----------+---------------------+--------
-            1 |        2 |                   1 |      0
+ transactions | postings | idempotency_records | outbox | published 
+--------------+----------+---------------------+--------+-----------
+            1 |        2 |                   1 |      1 |         1
 (1 row)
 ```
+
+One outbox row for the one journal; the replay, the 409, the 422, and the 400 wrote none. `published` turns 1 within about a second of the post. Read the event from Kafka:
+
+```bash
+docker compose exec -T kafka /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server localhost:9092 --topic ledger.transactions.posted \
+  --from-beginning --formatter-property print.key=true --timeout-ms 8000
+```
+
+The key is the transaction id, and the value is the envelope above (Postgres `jsonb` may print its keys in another order). The consumer stops after 8 seconds of silence and prints a `TimeoutException` and `Processed a total of 1 messages`; that is expected.
 
 The `inv-1042*.json` files are scratch in the current directory.
 
@@ -465,7 +487,7 @@ The compose stack, schema, and posting API are public. The reconciliation agent,
 
 | When | What is public |
 | --- | --- |
-| Week of Nov 24, 2026 | Compose, schema, health, and the posting API (201, replay, 409, 422). `GET /transactions/{id}` and the `ledger-api` GitHub Actions workflow followed. |
+| Week of Nov 24, 2026 | Compose, schema, health, and the posting API (201, replay, 409, 422). `GET /transactions/{id}`, the `ledger-api` GitHub Actions workflow, and the Kafka outbox publisher followed. |
 | Week of Dec 1 | Planned: reconciliation agent, 10 seeded bugs, local evals. |
 | Week of Dec 8 | Planned: guardrail evals in GitHub Actions, Bedrock, a small AWS deploy, a one-page approval UI. |
 | Week of Dec 15 | Planned: demo video and this pilot plan filled in with measured results. |
