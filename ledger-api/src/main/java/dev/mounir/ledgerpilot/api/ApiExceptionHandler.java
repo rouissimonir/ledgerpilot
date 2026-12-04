@@ -1,6 +1,10 @@
 package dev.mounir.ledgerpilot.api;
 
 import dev.mounir.ledgerpilot.account.AccountNotFoundException;
+import dev.mounir.ledgerpilot.finding.FindingGateException;
+import dev.mounir.ledgerpilot.finding.FindingMalformedException;
+import dev.mounir.ledgerpilot.finding.FindingNotFoundException;
+import dev.mounir.ledgerpilot.ledger.AppendRefusedException;
 import dev.mounir.ledgerpilot.idempotency.IdempotencyConflictException;
 import dev.mounir.ledgerpilot.idempotency.MalformedRequestException;
 import dev.mounir.ledgerpilot.ledger.LedgerRejectedException;
@@ -35,6 +39,26 @@ public class ApiExceptionHandler {
     @ExceptionHandler(TransactionNotFoundException.class)
     public ResponseEntity<ApiError> unknownTransaction(TransactionNotFoundException ex) {
         return ResponseEntity.status(HttpStatus.NOT_FOUND).body(new ApiError("NOT_FOUND", ex.getMessage()));
+    }
+
+    @ExceptionHandler(FindingNotFoundException.class)
+    public ResponseEntity<ApiError> unknownFinding(FindingNotFoundException ex) {
+        return ResponseEntity.status(HttpStatus.NOT_FOUND).body(new ApiError("NOT_FOUND", ex.getMessage()));
+    }
+
+    @ExceptionHandler(FindingGateException.class)
+    public ResponseEntity<ApiError> gate(FindingGateException ex) {
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(new ApiError(ex.code(), ex.getMessage()));
+    }
+
+    @ExceptionHandler(AppendRefusedException.class)
+    public ResponseEntity<ApiError> appendRefused(AppendRefusedException ex) {
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(new ApiError("APPEND_REFUSED", ex.getMessage()));
+    }
+
+    @ExceptionHandler(FindingMalformedException.class)
+    public ResponseEntity<ApiError> malformedFinding(FindingMalformedException ex) {
+        return ResponseEntity.badRequest().body(new ApiError("MALFORMED_REQUEST", ex.getMessage()));
     }
 
     @ExceptionHandler({
