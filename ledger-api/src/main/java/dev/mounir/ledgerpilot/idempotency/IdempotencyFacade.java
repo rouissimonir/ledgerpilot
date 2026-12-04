@@ -25,7 +25,8 @@ public class IdempotencyFacade {
     }
 
     public StoredResponse post(String key, PostTransactionCommand command) {
-        if (key == null || key.isEmpty() || key.length() > 255) {
+        // corr- keys belong to the correction path; a client cannot claim one ahead of a repair.
+        if (key == null || key.isEmpty() || key.length() > 255 || key.startsWith("corr-")) {
             throw new MalformedRequestException();
         }
         requireShape(command);

@@ -37,12 +37,25 @@ public class LedgerService {
 
     @Transactional
     public StoredResponse post(String key, String hash, PostTransactionCommand command) {
+        return postJournal(key, hash, command, null);
+    }
+
+    /**
+     * Same path as {@link #post}, with the journal linked to the finding it repairs. Only the
+     * correction service calls this, after the finding row is locked and approved.
+     */
+    @Transactional
+    public StoredResponse postCorrection(UUID findingId, String key, String hash, PostTransactionCommand command) {
+        return postJournal(key, hash, command, findingId);
+    }
+
+    private StoredResponse postJournal(String key, String hash, PostTransactionCommand command, UUID correctsFindingId) {
         List<String> codes = command.postings().stream().map(PostingLine::accountCode).distinct().toList();
         Map<String, UUID> accountIds = accounts.findIdsByCodes(codes);
         LedgerInvariants.check(command, accountIds.keySet());
 
         UUID transactionId = ledger.insertTransaction(
-                key, command.externalRef(), command.description(), command.occurredAt());
+                key, command.externalRef(), command.description(), command.occurredAt(), correctsFindingId);
         for (PostingLine line : command.postings()) {
             ledger.insertPosting(
                     transactionId,
