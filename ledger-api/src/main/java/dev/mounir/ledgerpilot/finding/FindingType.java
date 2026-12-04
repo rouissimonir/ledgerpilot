@@ -1,0 +1,14 @@
+package dev.mounir.ledgerpilot.finding;
+
+public enum FindingType {
+    BALANCE_DRIFT,
+    UNBALANCED_JOURNAL,
+    DUPLICATE_EVENT,
+    AMOUNT_MISMATCH,
+    WRONG_ACCOUNT,
+    SWAPPED_SIDES,
+    CURRENCY_MISMATCH,
+    ROUNDING_GAP,
+    SUSPENSE_BALANCE,
+    MISSING_ENTRY
+}

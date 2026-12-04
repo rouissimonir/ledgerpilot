@@ -9,6 +9,8 @@ import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 
+import dev.mounir.ledgerpilot.finding.FindingType;
+
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.SqlParameterValue;
 import org.springframework.stereotype.Repository;
@@ -23,16 +25,22 @@ public class LedgerRepository {
     }
 
     public UUID insertTransaction(String idempotencyKey, String externalRef, String description, Instant occurredAt) {
+        return insertTransaction(idempotencyKey, externalRef, description, occurredAt, null);
+    }
+
+    public UUID insertTransaction(String idempotencyKey, String externalRef, String description, Instant occurredAt,
+                                  UUID correctsFindingId) {
         return jdbc.queryForObject("""
-                INSERT INTO transaction (idempotency_key, external_ref, description, occurred_at)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO transaction (idempotency_key, external_ref, description, occurred_at, corrects_finding_id)
+                VALUES (?, ?, ?, ?, ?)
                 RETURNING id
                 """,
                 (rs, row) -> rs.getObject(1, UUID.class),
                 idempotencyKey,
                 new SqlParameterValue(Types.VARCHAR, externalRef),
                 description,
-                OffsetDateTime.ofInstant(occurredAt, ZoneOffset.UTC));
+                OffsetDateTime.ofInstant(occurredAt, ZoneOffset.UTC),
+                new SqlParameterValue(Types.OTHER, correctsFindingId));
     }
 
     public void insertPosting(UUID transactionId, UUID accountId, Side side, long amountMinor, String currency) {
@@ -71,6 +79,38 @@ public class LedgerRepository {
                 """,
                 debitMinor,
                 creditMinor,
+                accountId);
+        if (updated != 1) {
+            throw new IllegalStateException("balance row not updated");
+        }
+    }
+
+    /**
+     * The one path that adds a line to a journal that is already posted. It exists for the
+     * approved UNBALANCED_JOURNAL repair only, and refuses every other type before any SQL runs.
+     */
+    public void appendPosting(FindingType type, UUID transactionId, UUID accountId,
+                              Side side, long amountMinor, String currency) {
+        if (type != FindingType.UNBALANCED_JOURNAL) {
+            throw new AppendRefusedException();
+        }
+        insertPosting(transactionId, accountId, side, amountMinor, currency);
+        lockBalances(List.of(accountId));
+        addToBalance(accountId,
+                side == Side.DEBIT ? amountMinor : 0,
+                side == Side.CREDIT ? amountMinor : 0);
+    }
+
+    /** Overwrites the cached balance with the sum of the account's postings. */
+    public void recomputeBalance(UUID accountId) {
+        int updated = jdbc.update("""
+                UPDATE account_balance b
+                SET debit_minor = COALESCE((SELECT sum(amount_minor) FROM posting
+                                            WHERE account_id = b.account_id AND side = 'DEBIT'), 0),
+                    credit_minor = COALESCE((SELECT sum(amount_minor) FROM posting
+                                             WHERE account_id = b.account_id AND side = 'CREDIT'), 0)
+                WHERE b.account_id = ?
+                """,
                 accountId);
         if (updated != 1) {
             throw new IllegalStateException("balance row not updated");
