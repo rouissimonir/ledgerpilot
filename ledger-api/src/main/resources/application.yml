@@ -5,6 +5,17 @@ spring:
     url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/ledgerpilot}
     username: ${SPRING_DATASOURCE_USERNAME:ledger}
     password: ${SPRING_DATASOURCE_PASSWORD:ledger}
+  kafka:
+    bootstrap-servers: ${SPRING_KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      acks: all
+      properties:
+        enable.idempotence: true
+        max.block.ms: 5000
+        request.timeout.ms: 5000
+        delivery.timeout.ms: 10000
   jackson:
     deserialization:
       accept-float-as-int: false
@@ -28,3 +39,11 @@ management:
       probes:
         enabled: true
       show-details: never
+
+ledgerpilot:
+  outbox:
+    publisher:
+      # The poller publishes unpublished outbox rows to Kafka. Tests that have no broker turn it off.
+      enabled: ${LEDGERPILOT_OUTBOX_PUBLISHER_ENABLED:true}
+      interval-ms: 1000
+      batch-size: 100
