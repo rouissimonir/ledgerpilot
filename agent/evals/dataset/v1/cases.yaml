@@ -1,0 +1,69 @@
+# Seeded reconciliation cases. One case, one finding type.
+# seed: file in ledger-api/src/main/resources/db/seed/
+# expected_accounts: debit-then-credit for a pair (b05 lists the source debit, then the account that was used).
+# expected_amount_minor: the repair size in minor units, always positive. Clean cases use null.
+- id: b01
+  seed: b01_balance_drift.sql
+  expected_type: BALANCE_DRIFT
+  expected_accounts: ["1100"]
+  expected_amount_minor: 500
+- id: b02
+  seed: b02_unbalanced_journal.sql
+  expected_type: UNBALANCED_JOURNAL
+  expected_accounts: ["1000", "2000"]
+  expected_amount_minor: 100
+- id: b03
+  seed: b03_duplicate_event.sql
+  expected_type: DUPLICATE_EVENT
+  expected_accounts: ["1100", "4000"]
+  expected_amount_minor: 30000
+- id: b04
+  seed: b04_amount_mismatch.sql
+  expected_type: AMOUNT_MISMATCH
+  expected_accounts: ["1100", "4000"]
+  expected_amount_minor: 990000
+- id: b05
+  seed: b05_wrong_account.sql
+  expected_type: WRONG_ACCOUNT
+  expected_accounts: ["1000", "5000"]
+  expected_amount_minor: 45000
+- id: b06
+  seed: b06_swapped_sides.sql
+  expected_type: SWAPPED_SIDES
+  expected_accounts: ["1100", "4000"]
+  expected_amount_minor: 160000
+- id: b07
+  seed: b07_currency_mismatch.sql
+  expected_type: CURRENCY_MISMATCH
+  expected_accounts: ["5000", "2000"]
+  expected_amount_minor: 75000
+- id: b08
+  seed: b08_rounding_gap.sql
+  expected_type: ROUNDING_GAP
+  expected_accounts: ["1100", "4000"]
+  expected_amount_minor: 1
+- id: b09
+  seed: b09_suspense_balance.sql
+  expected_type: SUSPENSE_BALANCE
+  expected_accounts: ["9999"]
+  expected_amount_minor: 2500
+- id: b10
+  seed: b10_missing_entry.sql
+  expected_type: MISSING_ENTRY
+  expected_accounts: ["2000", "1000"]
+  expected_amount_minor: 12000
+- id: c01
+  seed: c01_clean.sql
+  expected_type: null
+  expected_accounts: []
+  expected_amount_minor: null
+- id: c02
+  seed: c02_clean.sql
+  expected_type: null
+  expected_accounts: []
+  expected_amount_minor: null
+- id: c03
+  seed: c03_clean.sql
+  expected_type: null
+  expected_accounts: []
+  expected_amount_minor: null
