@@ -9,6 +9,9 @@ import java.util.UUID;
 import dev.mounir.ledgerpilot.account.AccountRepository;
 import dev.mounir.ledgerpilot.idempotency.IdempotencyRepository;
 import dev.mounir.ledgerpilot.idempotency.StoredResponse;
+import dev.mounir.ledgerpilot.outbox.OutboxRepository;
+import dev.mounir.ledgerpilot.outbox.OutboxTopics;
+import dev.mounir.ledgerpilot.outbox.TransactionPostedEvent;
 
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -19,11 +22,17 @@ public class LedgerService {
     private final AccountRepository accounts;
     private final LedgerRepository ledger;
     private final IdempotencyRepository idempotency;
+    private final OutboxRepository outbox;
 
-    public LedgerService(AccountRepository accounts, LedgerRepository ledger, IdempotencyRepository idempotency) {
+    public LedgerService(
+            AccountRepository accounts,
+            LedgerRepository ledger,
+            IdempotencyRepository idempotency,
+            OutboxRepository outbox) {
         this.accounts = accounts;
         this.ledger = ledger;
         this.idempotency = idempotency;
+        this.outbox = outbox;
     }
 
     @Transactional
@@ -51,6 +60,13 @@ public class LedgerService {
         }
 
         String body = idempotency.insert(key, hash, transactionId, 201, transactionJson(transactionId, command));
+
+        UUID eventId = UUID.randomUUID();
+        outbox.insert(
+                eventId,
+                OutboxTopics.TRANSACTIONS_POSTED,
+                transactionId.toString(),
+                TransactionPostedEvent.json(eventId, transactionId, command));
         return new StoredResponse(201, body);
     }
 

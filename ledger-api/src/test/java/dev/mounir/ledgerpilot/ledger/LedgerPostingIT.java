@@ -25,7 +25,9 @@ import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@SpringBootTest(
+        webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+        properties = "ledgerpilot.outbox.publisher.enabled=false")
 @Testcontainers
 class LedgerPostingIT {
 
@@ -57,6 +59,7 @@ class LedgerPostingIT {
         assertEquals(HttpStatus.CREATED, created.getStatusCode());
         assertPostedInvoice(created.getBody());
         assertInvoiceWritten();
+        assertOutboxEvent(created.getBody());
         assertEquals("Invoice 1042", storedDescription("inv-1042"));
         assertBalance("1100", 150000, 0);
         assertBalance("4000", 0, 150000);
@@ -150,7 +153,29 @@ class LedgerPostingIT {
         assertEquals(1L, count("transaction"));
         assertEquals(2L, count("posting"));
         assertEquals(1L, count("idempotency_record"));
-        assertEquals(0L, count("outbox"));
+        assertEquals(1L, count("outbox"));
+    }
+
+    private void assertOutboxEvent(String postBody) throws Exception {
+        String transactionId = read(postBody).get("transactionId").asText();
+        assertEquals("ledger.transactions.posted",
+                jdbc.queryForObject("SELECT topic FROM outbox", String.class));
+        assertEquals(transactionId,
+                jdbc.queryForObject("SELECT aggregate_id FROM outbox", String.class));
+        assertEquals(0L, jdbc.queryForObject(
+                "SELECT count(*) FROM outbox WHERE published_at IS NOT NULL", Long.class));
+        String payload = jdbc.queryForObject("SELECT payload::text FROM outbox", String.class);
+        assertFalse(payload.contains("description"));
+        assertFalse(payload.contains("Invoice 1042"));
+        JsonNode event = read(payload);
+        assertEquals(jdbc.queryForObject("SELECT id::text FROM outbox", String.class),
+                event.get("eventId").asText());
+        assertEquals("ledger.transaction.posted", event.get("type").asText());
+        assertEquals(transactionId, event.get("aggregateId").asText());
+        assertEquals("2026-11-24T08:00:00Z", event.get("occurredAt").asText());
+        assertEquals(transactionId, event.get("payload").get("transactionId").asText());
+        assertEquals("INV-1042", event.get("payload").get("externalRef").asText());
+        assertEquals(2, event.get("payload").get("postings").size());
     }
 
     private void assertNothingWritten() {
