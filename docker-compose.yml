@@ -15,7 +15,8 @@ services:
       timeout: 3s
       retries: 20
 
-  # Running so the broker address stays put. The API does not publish until the outbox task.
+  # The API's outbox poller publishes posted journals here. The API does not wait for the
+  # broker at boot; unpublished rows stay in the outbox until Kafka is reachable.
   kafka:
     image: apache/kafka:4.4.0
     hostname: kafka
@@ -52,6 +53,7 @@ services:
       SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/ledgerpilot
       SPRING_DATASOURCE_USERNAME: ledger
       SPRING_DATASOURCE_PASSWORD: ledger
+      SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:19092
     depends_on:
       postgres:
         condition: service_healthy
