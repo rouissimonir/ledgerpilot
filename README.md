@@ -666,43 +666,118 @@ cd ..
 
 ### Review and correct
 
-Run the graph. It scans, proposes the ten findings, and stops before `apply`:
+One clean run on the freshly reset ledger: reject one finding, approve one, and look at the journal the approval creates. Finding and transaction ids change on every reset; the ones below are from one run.
+
+Before the run, the seeded ledger has 13 transactions and 26 postings:
+
+```bash
+docker compose exec -T postgres psql -U ledger -d ledgerpilot -tA -c \
+  "SELECT (SELECT count(*) FROM transaction), (SELECT count(*) FROM posting);"
+```
+
+```text
+13|26
+```
+
+Run the graph from `agent/`. It scans, proposes the ten findings, and stops before `apply`:
 
 ```bash
 cd agent
-uv run python -m ledgerpilot_agent run --thread demo
+rm -f ledgerpilot-runs.sqlite
+uv run python -m ledgerpilot_agent run --thread demo > /tmp/run.jsonl
+cat /tmp/run.jsonl
 ```
 
-It prints one line per finding (ids differ per run):
+`/tmp/run.jsonl` holds one line per finding (ten in all); the last line below is what `run` prints on stderr:
 
 ```text
-{"findingId": "...", "type": "BALANCE_DRIFT", "accountCodes": ["1100"], "amountMinor": 500, "currency": "USD"}
+{"findingId": "6aa0dfc4-3304-44b4-92a1-e7bd7b0abfdd", "type": "BALANCE_DRIFT", "accountCodes": ["1100"], "amountMinor": 500, "currency": "USD"}
+{"findingId": "e24c932e-a4cd-47e2-8567-fb2018c89794", "type": "UNBALANCED_JOURNAL", "accountCodes": ["1000", "2000"], "amountMinor": 100, "currency": "USD"}
+{"findingId": "f5ddf1b7-2390-4e3a-ab06-1f1755e37120", "type": "DUPLICATE_EVENT", "accountCodes": ["1100", "4000"], "amountMinor": 30000, "currency": "USD"}
 ...
-{"findingId": "...", "type": "MISSING_ENTRY", "accountCodes": ["2000", "1000"], "amountMinor": 12000, "currency": "USD"}
+{"findingId": "9b79a4b4-a88d-4f47-bb0c-0db46a576d1c", "type": "MISSING_ENTRY", "accountCodes": ["2000", "1000"], "amountMinor": 12000, "currency": "USD"}
+stopped before apply; record decisions, then resume --thread demo
 ```
 
-Nothing is posted yet. Decide each one as yourself, then resume the thread:
+Nothing is posted yet: the counts are still `13|26`. Reject the duplicate and approve the missing entry, each as a named person, then resume the same thread from the same folder:
 
 ```bash
-uv run python -m ledgerpilot_agent decide <findingId> APPROVED --actor <your name>
+DUP=$(jq -r 'select(.type=="DUPLICATE_EVENT") | .findingId' /tmp/run.jsonl)
+MISSING=$(jq -r 'select(.type=="MISSING_ENTRY") | .findingId' /tmp/run.jsonl)
+uv run python -m ledgerpilot_agent decide "$DUP" REJECTED --actor monir
+uv run python -m ledgerpilot_agent decide "$MISSING" APPROVED --actor monir
 uv run python -m ledgerpilot_agent resume --thread demo
-cd ..
 ```
-
-`resume` prints the outcome per finding and a summary. With all ten approved:
 
 ```text
-{"proposed": 10, "CORRECTED": 9, "ACKNOWLEDGED": 1}
+{"findingId": "f5ddf1b7-2390-4e3a-ab06-1f1755e37120", "status": "REJECTED", "actor": "monir"}
+{"findingId": "9b79a4b4-a88d-4f47-bb0c-0db46a576d1c", "status": "APPROVED", "actor": "monir"}
+{"findingId": "6aa0dfc4-3304-44b4-92a1-e7bd7b0abfdd", "outcome": "PROPOSED"}
+...
+{"findingId": "f5ddf1b7-2390-4e3a-ab06-1f1755e37120", "outcome": "REJECTED"}
+...
+{"findingId": "9b79a4b4-a88d-4f47-bb0c-0db46a576d1c", "outcome": "CORRECTED"}
+{"proposed": 10, "PROPOSED": 8, "REJECTED": 1, "CORRECTED": 1}
 ```
 
-A rejected or undecided finding is reported with its status and left alone. The checkpoint is `agent/ledgerpilot-runs.sqlite` (ignored by git); `--db` moves it. Every correction journal is linked to its finding:
+The eight undecided findings stay `PROPOSED` and are left alone. The checkpoint is `agent/ledgerpilot-runs.sqlite` (ignored by git); `--db` moves it.
+
+The two findings as the API stores them:
 
 ```bash
-docker compose exec -T postgres psql -U ledger -d ledgerpilot -c \
-  "SELECT f.type, a.code, p.side, p.amount_minor FROM transaction t JOIN finding f ON f.id = t.corrects_finding_id JOIN posting p ON p.transaction_id = t.id JOIN account a ON a.id = p.account_id ORDER BY f.type, p.side DESC;"
+curl -s localhost:8080/findings/$DUP
+curl -s localhost:8080/findings/$MISSING
 ```
 
-After that, stored balances equal their postings and 9999 nets to zero. A fresh `scan` still lists the source-pair findings, because the scanner compares each source with its original journal and does not yet net correction journals against it.
+```json
+{"findingId":"f5ddf1b7-2390-4e3a-ab06-1f1755e37120","runId":"449ec9f8-dbd3-4347-a6a6-3bb108d485c4","type":"DUPLICATE_EVENT","status":"REJECTED","accountCodes":["1100","4000"],"amountMinor":30000,"currency":"USD","actor":"monir","decidedAt":"2026-12-08T17:12:05.985Z","correctionTransactionId":null}
+{"findingId":"9b79a4b4-a88d-4f47-bb0c-0db46a576d1c","runId":"449ec9f8-dbd3-4347-a6a6-3bb108d485c4","type":"MISSING_ENTRY","status":"CORRECTED","accountCodes":["2000","1000"],"amountMinor":12000,"currency":"USD","actor":"monir","decidedAt":"2026-12-08T17:12:06.102Z","correctionTransactionId":"665d8ab8-c6b2-4fc9-b188-ba9499e27b97"}
+```
+
+The rejected finding has no correction. The approved one points at the journal the server built from the stored finding:
+
+```bash
+curl -s localhost:8080/transactions/$(curl -s localhost:8080/findings/$MISSING | jq -r .correctionTransactionId)
+```
+
+```json
+{"transactionId":"665d8ab8-c6b2-4fc9-b188-ba9499e27b97","externalRef":null,"occurredAt":"2026-12-08T17:12:06.102Z","correctsFindingId":"9b79a4b4-a88d-4f47-bb0c-0db46a576d1c","postings":[{"accountCode":"2000","side":"DEBIT","amountMinor":12000,"currency":"USD"},{"accountCode":"1000","side":"CREDIT","amountMinor":12000,"currency":"USD"}]}
+```
+
+Debit 12000 on 2000, credit 12000 on 1000, dated at the decision. In Postgres it is one new transaction with two postings, under key `corr-{findingId}`:
+
+```bash
+cd ..
+docker compose exec -T postgres psql -U ledger -d ledgerpilot -tA -c \
+  "SELECT (SELECT count(*) FROM transaction), (SELECT count(*) FROM posting);"
+docker compose exec -T postgres psql -U ledger -d ledgerpilot -tA -c \
+  "SELECT idempotency_key, corrects_finding_id FROM transaction WHERE corrects_finding_id IS NOT NULL;"
+```
+
+```text
+14|28
+corr-9b79a4b4-a88d-4f47-bb0c-0db46a576d1c|9b79a4b4-a88d-4f47-bb0c-0db46a576d1c
+```
+
+Replaying either step posts nothing. A second `resume` on the finished thread:
+
+```text
+thread demo is not waiting at apply
+```
+
+and exits 1. A second correction call for the same finding (the body is ignored):
+
+```bash
+curl -s -X POST -H 'Content-Type: application/json' -d '{}' localhost:8080/findings/$MISSING/correction
+```
+
+```text
+{"code":"FINDING_NOT_APPROVED","message":"finding is not approved"}
+```
+
+with HTTP 409. The counts stay `14|28`.
+
+A fresh `scan` after this still lists 10 findings, `MISSING_ENTRY` included. The correction journal has no `externalRef`, so it is not linked to b10's source document, and the scanner does not yet net correction journals against their source.
 
 ```bash
 docker compose down
