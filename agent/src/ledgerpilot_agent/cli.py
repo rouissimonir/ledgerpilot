@@ -8,11 +8,17 @@ import sys
 
 import httpx
 
+from ledgerpilot_agent.explain import explain_finding
+from ledgerpilot_agent.model import RationaleModel, model_from_env
 from ledgerpilot_agent.scan import scan
 from ledgerpilot_agent.tools import LedgerApiError, LedgerClient
 
 
-def main(argv: list[str] | None = None, client: LedgerClient | None = None) -> int:
+def main(
+    argv: list[str] | None = None,
+    client: LedgerClient | None = None,
+    model: RationaleModel | None = None,
+) -> int:
     parser = argparse.ArgumentParser(prog="ledgerpilot_agent")
     parser.add_argument("--api-url", help="ledger API base URL (default: $LEDGERPILOT_API_URL or localhost:8080)")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -24,6 +30,10 @@ def main(argv: list[str] | None = None, client: LedgerClient | None = None) -> i
 
     scan_cmd = commands.add_parser("scan", help="run the deterministic checks and print one finding per line")
     scan_cmd.add_argument("--file", help="scan a saved snapshot JSON instead of calling the API")
+
+    explain_cmd = commands.add_parser("explain", help="explain one finding through the configured model key")
+    explain_cmd.add_argument("--type", required=True, dest="finding_type", help="finding type, for example MISSING_ENTRY")
+    explain_cmd.add_argument("--file", help="scan a saved snapshot JSON instead of calling the API")
 
     run = commands.add_parser("run", help="scan, propose every finding, and stop before apply")
     run.add_argument("--thread", required=True, help="thread id to resume later")
@@ -48,13 +58,10 @@ def main(argv: list[str] | None = None, client: LedgerClient | None = None) -> i
             snapshot = client.get_snapshot()
             print(json.dumps({key: len(snapshot[key]) for key in ("balances", "transactions", "sourceDocuments")}))
         elif args.command == "scan":
-            if args.file:
-                with open(args.file) as handle:
-                    snapshot = json.load(handle)
-            else:
-                snapshot = client.get_snapshot()
-            for finding in scan(snapshot):
+            for finding in scan(_load_snapshot(client, args.file)):
                 print(json.dumps(finding.to_dict()))
+        elif args.command == "explain":
+            return _explain(client, args, model)
         elif args.command == "decide":
             print(json.dumps(client.decide(args.finding_id, args.decision, args.actor)))
         elif args.command in ("run", "resume"):
@@ -69,6 +76,30 @@ def main(argv: list[str] | None = None, client: LedgerClient | None = None) -> i
     finally:
         if own_client:
             client.close()
+
+
+def _load_snapshot(client: LedgerClient, path: str | None) -> dict:
+    if path:
+        with open(path) as handle:
+            return json.load(handle)
+    return client.get_snapshot()
+
+
+def _explain(client: LedgerClient, args: argparse.Namespace, model: RationaleModel | None) -> int:
+    matches = [f.to_dict() for f in scan(_load_snapshot(client, args.file)) if f.type == args.finding_type]
+    if not matches:
+        print(f"no {args.finding_type} finding in the snapshot", file=sys.stderr)
+        return 1
+    finding = matches[0]
+    model = model if model is not None else model_from_env()
+    if model is None:
+        print("no model key set; using template", file=sys.stderr)
+    explanation = explain_finding(finding, model)
+    if explanation.error:
+        print(f"model call failed; using template ({explanation.error})", file=sys.stderr)
+    print(json.dumps({key: finding[key] for key in ("type", "accountCodes", "amountMinor", "currency")}
+                     | {"rationale": explanation.text, "source": explanation.source}))
+    return 0
 
 
 def _run_graph(client: LedgerClient, args: argparse.Namespace) -> int:

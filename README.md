@@ -208,7 +208,7 @@ uv sync
 uv run pytest
 ```
 
-`tests/test_tools.py` drives `LedgerClient` and the CLI through `httpx.MockTransport`, so no API has to run. `tests/test_scan.py` runs the scanner on `evals/fixtures/snapshot-v1.json`: one finding per closed type with the accounts and amount from `cases.yaml`, nothing citing c01–c03, closed type order, both figures on the amount and rounding findings, no pair finding on the b03 duplicates or a journal 1 unit over its source, the whole-account drift sum, determinism under reordering, no mutation of the input, and a `ValueError` for non-integer amounts or an unknown side. `tests/test_apply_gate.py` runs the graph against a fake API with an in-memory checkpointer: a run stops before `apply` with ten proposals and no correction; resuming without an approval corrects nothing; writing `decision: APPROVED` and `amountMinor: 1` into graph state corrects nothing; only the finding the API reports as `APPROVED` is corrected, with an empty `{}` body; re-running `apply` does not correct twice; the CLI `run` / `decide` / `resume` path works through a SQLite checkpoint. The `agent` workflow in GitHub Actions runs the same two commands.
+`tests/test_tools.py` drives `LedgerClient` and the CLI through `httpx.MockTransport`, so no API has to run. `tests/test_scan.py` runs the scanner on `evals/fixtures/snapshot-v1.json`: one finding per closed type with the accounts and amount from `cases.yaml`, nothing citing c01–c03, closed type order, both figures on the amount and rounding findings, no pair finding on the b03 duplicates or a journal 1 unit over its source, the whole-account drift sum, determinism under reordering, no mutation of the input, and a `ValueError` for non-integer amounts or an unknown side. `tests/test_apply_gate.py` runs the graph against a fake API with an in-memory checkpointer: a run stops before `apply` with ten proposals and no correction; resuming without an approval corrects nothing; writing `decision: APPROVED` and `amountMinor: 1` into graph state corrects nothing; only the finding the API reports as `APPROVED` is corrected, with an empty `{}` body; re-running `apply` does not correct twice; the CLI `run` / `decide` / `resume` path works through a SQLite checkpoint. `tests/test_explain.py` never touches the network: it fakes each provider with `httpx.MockTransport` and passes explicit environment mappings, and checks that no key means no model, the first key wins, `repr` hides the key, the prompt carries only the finding's fields, a 200 is parsed, a 500, a connection error, or a blank answer falls back to the template, and the `explain` command reports `model` or `template` as its source. The `agent` workflow in GitHub Actions runs the same two commands.
 
 ### Reconciliation snapshot
 
@@ -256,7 +256,7 @@ Every file uses fixed ids (`10000000-…` for journals, `20000000-…` for sourc
 
 ### Reconciliation agent
 
-The HTTP client, the CLI, the scanner (`scan.py`), and the graph (`graph.py`) exist today. The explanation step uses a fixed template until a model is plugged into `model.py`.
+The HTTP client, the CLI, the scanner (`scan.py`), and the graph (`graph.py`) exist today. The explanation step uses a fixed template in the graph; `model.py` can also call one hosted model over plain HTTP when a key is set.
 
 The agent is a Python 3.12 package (`ledgerpilot_agent`) driven by LangGraph:
 
@@ -299,7 +299,7 @@ uv run python -m ledgerpilot_agent scan --file evals/fixtures/snapshot-v1.json
 
 Without `--file` it scans the live `GET /reconcile/snapshot`.
 
-`explain` asks a model for one line of rationale per finding and nothing else. It cannot add findings or supply an amount that gets posted. If there is no model, the call fails, or it returns nothing, the template `"{type} on {codes} for {amountMinor} {currency}"` is stored instead, so a model outage cannot hide a real break. Today the default is the template; checking a model's text against the finding's amount is planned with the model.
+`explain` asks a model for one line of rationale per finding and nothing else. It cannot add findings or supply an amount that gets posted. If there is no model, the call fails, or it returns nothing, the template `"{type} on {codes} for {amountMinor} {currency}"` is stored instead, so a model outage cannot hide a real break. Today `run` and `resume` use the template. `explain --type X` sends one finding to a hosted model when a key is set (see [agent/README.md](agent/README.md)); the prompt holds only the type, account codes, amount, currency, and evidence ids. Checking a model's text against the finding's amount is planned with the scorer.
 
 `propose` posts each finding to `POST /findings` as `PROPOSED`. The graph is compiled with `interrupt_before=["apply"]`, so every run stops there with nothing posted. A person approves or rejects each finding through the API. On resume, `apply` asks `GET /findings/{id}` for each status and acts only on `APPROVED`; a `decision` or `amountMinor` written into graph state is never read. For each approved finding it calls `POST /findings/{id}/correction` with an empty body. The server, not the agent, builds the repair from the stored finding.
 
@@ -731,6 +731,19 @@ Agreed on Nov 24, 2026, before the agent exists. Targets below stay fixed throug
 **How:** one timed pass on Sat Dec 5, 2026, before any prompt tuning. Same dataset the agent scores against.
 
 **Result:** not measured yet.
+
+The timed human pass has not been run yet, and no prompt has been tuned in the meantime.
+
+### Live rationale
+
+One finding explained through the configured model key, on the committed fixture:
+
+```bash
+cd agent
+uv run python -m ledgerpilot_agent explain --file evals/fixtures/snapshot-v1.json --type MISSING_ENTRY
+```
+
+Skipped: no model key in the environment. explain stores the template.
 
 The scanner is the system's own baseline. On this dataset it should find every seeded break and raise nothing on the clean events. The model is not the baseline.
 
