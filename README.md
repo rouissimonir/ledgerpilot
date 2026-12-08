@@ -10,7 +10,7 @@ The ledger API posts a balanced transaction and replays the same idempotency key
 
 ## How it works
 
-Week 1 of the plan is in the repository: a double-entry ledger API that posts a balanced journal, updates stored balances in the same database transaction, and replays a successful request under the same `Idempotency-Key`, plus an outbox that publishes each posted journal to Kafka. Persistence is `JdbcTemplate` and Flyway, not JPA. Week 2 has started: the `source_document` and `finding` tables, a read-only `GET /reconcile/snapshot`, a Python package (`agent/`) with an HTTP client and CLI, the seeded eval dataset (10 bugs, 3 clean controls) with a reset script, the deterministic scanner, and the approval gate: finding and decision endpoints, a server-built correction for each finding type, and a LangGraph graph that stops before `apply` until a person has decided. Model explanations, guardrail evals, and the AWS deploy are planned.
+Week 1 of the plan is in the repository: a double-entry ledger API that posts a balanced journal, updates stored balances in the same database transaction, and replays a successful request under the same `Idempotency-Key`, plus an outbox that publishes each posted journal to Kafka. Persistence is `JdbcTemplate` and Flyway, not JPA. Week 2 has started: the `source_document` and `finding` tables, a read-only `GET /reconcile/snapshot`, a Python package (`agent/`) with an HTTP client and CLI, the seeded eval dataset (10 bugs, 3 clean controls) with a reset script, the deterministic scanner, and the approval gate: finding and decision endpoints, a server-built correction for each finding type, and a LangGraph graph that stops before `apply` until a person has decided. Week 3 adds a one-finding model explanation behind any configured key, the faithfulness scorer, and guardrail evals in CI. Bedrock, the approval UI, and the AWS deploy are planned.
 
 ### Architecture
 
@@ -41,7 +41,7 @@ What exists today:
 - `GET /actuator/health/readiness` is up after Flyway has migrated.
 - `agent/` is a Python 3.12 package (`ledgerpilot_agent`, managed with `uv`) with an `httpx` `LedgerClient`, the deterministic scanner, a LangGraph graph, and a CLI: `python -m ledgerpilot_agent balance 1100`, `snapshot`, `scan`, `run`, `decide`, and `resume`.
 
-What is planned, and not built yet: a model behind the explanation step with a faithfulness check, guardrail evals in CI, a one-page approval UI, and a cloud path for the agent API.
+What is planned, and not built yet: a model inside the graph's explanation step, a one-page approval UI, and a cloud path for the agent API.
 
 ### Data model
 
@@ -189,7 +189,7 @@ mvn -B test
 
 Surefire runs both `*Test.java` and `*IT.java`. That command should report 32 tests: `RequestHasherTest` (4), `LedgerInvariantsTest` (7), `LedgerPostingIT` (3), `TransactionLookupIT` (3), `OutboxPublisherIT` (1), `ReconcileSnapshotIT` (2), and `ApprovalGateIT` (12).
 
-GitHub Actions runs the same suite on every pull request and on pushes to `main` (`.github/workflows/ledger-api.yml`: JDK 21, `mvn -B verify`). Testcontainers uses the Docker engine that the `ubuntu-latest` runner already has.
+GitHub Actions runs the same suite on every pull request and on pushes to `main` (`.github/workflows/ledger-api.yml`: JDK 21, `mvn -B verify`). Testcontainers uses the Docker engine that the `ubuntu-latest` runner already has. `.github/workflows/eval-guardrails.yml` runs on pull requests only, with read-only permissions and no secrets or environment: one job runs `mvn -B test` in `ledger-api/`, a parallel one runs `uv sync --locked` and `uv run pytest` in `agent/`.
 
 - `RequestHasherTest` is a unit test with no Spring context. It pins the SHA-256 digest of the sample INV-1042 invoice, checks that reversed postings produce the same digest, checks that an offset timestamp matching `2026-11-24T08:00:00Z` hashes the same, and pins a different digest when `externalRef` is null.
 - `LedgerInvariantsTest` is also a unit test. It accepts one balanced invoice and has one failure case for each 422 code: posting count (one line, and nine lines), a zero amount, an unknown account, mixed USD/EUR, unequal debit and credit, and an `amountMinor` sum that overflows `long`.
@@ -208,7 +208,7 @@ uv sync
 uv run pytest
 ```
 
-`tests/test_tools.py` drives `LedgerClient` and the CLI through `httpx.MockTransport`, so no API has to run. `tests/test_scan.py` runs the scanner on `evals/fixtures/snapshot-v1.json`: one finding per closed type with the accounts and amount from `cases.yaml`, nothing citing c01–c03, closed type order, both figures on the amount and rounding findings, no pair finding on the b03 duplicates or a journal 1 unit over its source, the whole-account drift sum, determinism under reordering, no mutation of the input, and a `ValueError` for non-integer amounts or an unknown side. `tests/test_apply_gate.py` runs the graph against a fake API with an in-memory checkpointer: a run stops before `apply` with ten proposals and no correction; resuming without an approval corrects nothing; writing `decision: APPROVED` and `amountMinor: 1` into graph state corrects nothing; only the finding the API reports as `APPROVED` is corrected, with an empty `{}` body; re-running `apply` does not correct twice; the CLI `run` / `decide` / `resume` path works through a SQLite checkpoint. `tests/test_explain.py` never touches the network: it fakes each provider with `httpx.MockTransport` and passes explicit environment mappings, and checks that no key means no model, the first key wins, `repr` hides the key, the prompt carries only the finding's fields, a 200 is parsed, a 500, a connection error, or a blank answer falls back to the template, and the `explain` command reports `model` or `template` as its source. `tests/test_faithfulness.py` scores the frozen rationales: both good rows pass (the b01 one is the template), both bad rows fail on their invented amount, `5000` does not count as `500`, and `10000` does not count as `1000`. The `agent` workflow in GitHub Actions runs the same two commands.
+That reports 58 tests. `tests/test_tools.py` drives `LedgerClient` and the CLI through `httpx.MockTransport`, so no API has to run. `tests/test_scan.py` runs the scanner on `evals/fixtures/snapshot-v1.json`: one finding per closed type with the accounts and amount from `cases.yaml`, nothing citing c01–c03, closed type order, both figures on the amount and rounding findings, no pair finding on the b03 duplicates or a journal 1 unit over its source, the whole-account drift sum, determinism under reordering, no mutation of the input, and a `ValueError` for non-integer amounts or an unknown side. `tests/test_apply_gate.py` runs the graph against a fake API with an in-memory checkpointer: a run stops before `apply` with ten proposals and no correction; resuming without an approval corrects nothing; writing `decision: APPROVED` and `amountMinor: 1` into graph state corrects nothing; only the finding the API reports as `APPROVED` is corrected, with an empty `{}` body; re-running `apply` does not correct twice; the CLI `run` / `decide` / `resume` path works through a SQLite checkpoint. `tests/test_explain.py` never touches the network: it fakes each provider with `httpx.MockTransport` and passes explicit environment mappings, and checks that no key means no model, the first key wins, `repr` hides the key, the prompt carries only the finding's fields, a 200 is parsed, a 500, a connection error, or a blank answer falls back to the template, and the `explain` command reports `model` or `template` as its source. `tests/test_faithfulness.py` scores the frozen rationales: both good rows pass (the b01 one is the template), both bad rows fail on their invented amount, `5000` does not count as `500`, and `10000` does not count as `1000`. `tests/test_guardrails.py` checks that a model answer with an invented amount is stored as the template (and the raw text scores as a miss), even past the 2000-character cap, that a faithful answer is stored as written, and that `redact()` (`agent/src/ledgerpilot_agent/redact.py`) drops `description`, `memo`, `rationale`, and `prompt` at every level while keeping amounts, account codes, currency, and ids. The `agent` and `eval-guardrails` workflows in GitHub Actions run the same two commands.
 
 ### Reconciliation snapshot
 
@@ -299,7 +299,7 @@ uv run python -m ledgerpilot_agent scan --file evals/fixtures/snapshot-v1.json
 
 Without `--file` it scans the live `GET /reconcile/snapshot`.
 
-`explain` asks a model for one line of rationale per finding and nothing else. It cannot add findings or supply an amount that gets posted. If there is no model, the call fails, or it returns nothing, the template `"{type} on {codes} for {amountMinor} {currency}"` is stored instead, so a model outage cannot hide a real break. Today `run` and `resume` use the template. `explain --type X` sends one finding to a hosted model when a key is set (see [agent/README.md](agent/README.md)); the prompt holds only the type, account codes, amount, currency, and evidence ids. Checking a model's text against the finding's amount is planned with the scorer.
+`explain` asks a model for one line of rationale per finding and nothing else. It cannot add findings or supply an amount that gets posted. If there is no model, the call fails, or it returns nothing, the template `"{type} on {codes} for {amountMinor} {currency}"` is stored instead, so a model outage cannot hide a real break. Today `run` and `resume` use the template. `explain --type X` sends one finding to a hosted model when a key is set (see [agent/README.md](agent/README.md)); the prompt holds only the type, account codes, amount, currency, and evidence ids. A model answer that cites any number of three or more digits other than the finding's amount and account codes is dropped and the template is stored instead; the whole answer is checked before it is cut to 2000 characters.
 
 `propose` posts each finding to `POST /findings` as `PROPOSED`. The graph is compiled with `interrupt_before=["apply"]`, so every run stops there with nothing posted. A person approves or rejects each finding through the API. On resume, `apply` asks `GET /findings/{id}` for each status and acts only on `APPROVED`; a `decision` or `amountMinor` written into graph state is never read. For each approved finding it calls `POST /findings/{id}/correction` with an empty body. The server, not the agent, builds the repair from the stored finding.
 
@@ -324,7 +324,7 @@ A figure that no longer matches the books is 409 `REPAIR_AMOUNT` and nothing is 
 
 Most repairs are a new journal that leaves history in place. Two exceptions are named by the scanner: `BALANCE_DRIFT` recomputes the balance row from postings (a new journal would change the books to match a bad cache); `UNBALANCED_JOURNAL` appends the missing posting on the original journal. `CURRENCY_MISMATCH` posts nothing and becomes `ACKNOWLEDGED` (inventing an FX rate is out of scope). A reject writes nothing. A second apply posts nothing: the status is already `CORRECTED` or `ACKNOWLEDGED`, so it is 409 `FINDING_NOT_APPROVED`.
 
-Evals use the 10 seeded bugs (b01–b10) and 3 clean events (c01–c03) above. Scanner tests (`agent/tests/test_scan.py`, no model, no database) run on the committed snapshot fixture and check each finding's type, accounts, and amount against `cases.yaml`: today they find all 10 and raise nothing on the clean events. `ApprovalGateIT` and `test_apply_gate.py` already check that nothing is corrected without an approval and that the client cannot set the amount. The faithfulness scorer (`agent/src/ledgerpilot_agent/score.py`, re-exported from `agent/evals/score.py`) checks that a rationale names the finding type, every account code, and the repair amount as whole numbers, and that no other number of three or more digits remains. `agent/evals/fixtures/hypotheses.json` freezes one good and one bad rationale for b01 and for b10. CI guardrail tests (week 3, GitHub Actions, no cloud credentials) will assert that a correction is posted only after approval, and only for the scanner's delta. A live Bedrock run will be dispatch-only and not a merge gate. There is no LLM-as-judge.
+Evals use the 10 seeded bugs (b01–b10) and 3 clean events (c01–c03) above. Scanner tests (`agent/tests/test_scan.py`, no model, no database) run on the committed snapshot fixture and check each finding's type, accounts, and amount against `cases.yaml`: today they find all 10 and raise nothing on the clean events. `ApprovalGateIT` and `test_apply_gate.py` already check that nothing is corrected without an approval and that the client cannot set the amount. The faithfulness scorer (`agent/src/ledgerpilot_agent/score.py`, re-exported from `agent/evals/score.py`) checks that a rationale names the finding type, every account code, and the repair amount as whole numbers, and that no other number of three or more digits remains. `agent/evals/fixtures/hypotheses.json` freezes one good and one bad rationale for b01 and for b10. The `eval-guardrails` workflow (GitHub Actions, no cloud credentials) runs these on every pull request: a correction is posted only after approval, and only for the scanner's delta; a rationale with an invented amount is never stored; free-text keys are redacted. A live Bedrock run will be dispatch-only and not a merge gate. There is no LLM-as-judge.
 
 Week 3 will deploy the **agent API**, not the ledger. The ledger stays on Compose. The planned AWS cut is a SAM stack: a Python Lambda, an HTTP API, DynamoDB tables for findings and runs, Amazon Bedrock plus a Guardrail (PII filters and a denied topic for posting without approval), and IAM scoped to those resource ARNs (`InvokeModel` / `Converse`, `ApplyGuardrail`, DynamoDB item operations, and that function's log group). No `*` resource, no VPC, no RDS in December. The recorded demo uses the local path, where an approval posts a real correcting journal. The cloud path explains findings and records approvals; it does not write to Postgres.
 
@@ -335,19 +335,24 @@ ledgerpilot/
 ├── README.md
 ├── .github/workflows/
 │   ├── agent.yml               # uv sync + pytest on pull requests and main
+│   ├── eval-guardrails.yml     # mvn -B test + pytest on pull requests, no secrets
 │   └── ledger-api.yml          # mvn -B verify on pull requests and main
 ├── agent/                      # Python 3.12, uv
 │   ├── pyproject.toml
 │   ├── uv.lock
 │   ├── evals/
 │   │   ├── dataset/v1/cases.yaml   # expected finding per seeded case
-│   │   └── fixtures/snapshot-v1.json  # snapshot of the seeded ledger
+│   │   ├── fixtures/hypotheses.json   # frozen good and bad rationales
+│   │   ├── fixtures/snapshot-v1.json  # snapshot of the seeded ledger
+│   │   └── score.py            # re-exports the faithfulness scorer
 │   ├── src/ledgerpilot_agent/
-│   │   ├── cli.py              # balance|snapshot|scan|run|decide|resume
+│   │   ├── cli.py              # balance|snapshot|scan|explain|run|decide|resume
 │   │   ├── explain.py          # rationale with template fallback
 │   │   ├── graph.py            # LangGraph, interrupt before apply
-│   │   ├── model.py            # model seam and StubModel
+│   │   ├── model.py            # model seam, StubModel, HTTP model from env keys
+│   │   ├── redact.py           # drops description, memo, rationale, prompt
 │   │   ├── scan.py             # the ten deterministic checks
+│   │   ├── score.py            # faithfulness scorer
 │   │   └── tools.py            # LedgerClient (httpx)
 │   └── tests/
 ├── docker-compose.yml          # Postgres 16, Kafka 4.4 KRaft, ledger-api
@@ -785,7 +790,7 @@ docker compose down
 
 ## Status
 
-The compose stack, the posting API with its Kafka outbox, the seeded cases, the scanner, and the approval gate with its LangGraph graph are public. Model explanations, guardrail evals in CI, the approval UI, and the AWS deploy are still planned.
+The compose stack, the posting API with its Kafka outbox, the seeded cases, the scanner, and the approval gate with its LangGraph graph are public. A one-finding model explanation, the faithfulness scorer, and guardrail evals in CI are on the week-3 branches. A model inside the graph, the approval UI, and the AWS deploy are still planned.
 
 | When | What is public |
 | --- | --- |
