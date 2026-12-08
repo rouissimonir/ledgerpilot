@@ -1,0 +1,30 @@
+[
+  {
+    "id": "b01-good",
+    "finding": {"type": "BALANCE_DRIFT", "accountCodes": ["1100"], "amountMinor": 500, "currency": "USD",
+                "evidence": {"transactionIds": [], "sourceDocumentIds": []}},
+    "rationale": "BALANCE_DRIFT on 1100 for 500 USD",
+    "faithful": true
+  },
+  {
+    "id": "b01-bad",
+    "finding": {"type": "BALANCE_DRIFT", "accountCodes": ["1100"], "amountMinor": 500, "currency": "USD",
+                "evidence": {"transactionIds": [], "sourceDocumentIds": []}},
+    "rationale": "BALANCE_DRIFT on 1100 for 500 USD Adjust by 999.",
+    "faithful": false
+  },
+  {
+    "id": "b10-good",
+    "finding": {"type": "MISSING_ENTRY", "accountCodes": ["2000", "1000"], "amountMinor": 12000, "currency": "USD",
+                "evidence": {"transactionIds": [], "sourceDocumentIds": ["20000000-0000-4000-8000-000000000010"]}},
+    "rationale": "MISSING_ENTRY on 2000 and 1000 for 12000 USD.",
+    "faithful": true
+  },
+  {
+    "id": "b10-bad",
+    "finding": {"type": "MISSING_ENTRY", "accountCodes": ["2000", "1000"], "amountMinor": 12000, "currency": "USD",
+                "evidence": {"transactionIds": [], "sourceDocumentIds": ["20000000-0000-4000-8000-000000000010"]}},
+    "rationale": "MISSING_ENTRY on 2000 and 1000 for 99999 USD.",
+    "faithful": false
+  }
+]
