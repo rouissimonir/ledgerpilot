@@ -120,13 +120,90 @@ class HttpRationaleModel:
         return "".join(part.get("text", "") for part in data["candidates"][0]["content"]["parts"])
 
 
-def model_from_env(env: Mapping[str, str] | None = None, http: httpx.Client | None = None) -> HttpRationaleModel | None:
-    """The first configured provider key wins; no key means no model (the template is used)."""
+# Global cross-Region inference profile for Amazon Nova 2 Lite, usable with Converse.
+DEFAULT_BEDROCK_MODEL_ID = "global.amazon.nova-2-lite-v1:0"
+
+
+class BedrockModel:
+    """Calls one Bedrock model through the Converse API. Credentials come from the AWS profile or
+    the default credential chain; none is ever passed in, stored, or printed here."""
+
+    def __init__(
+        self,
+        model_id: str,
+        region: str = "",
+        profile: str = "",
+        guardrail_id: str = "",
+        guardrail_version: str = "",
+        client: Any | None = None,
+    ) -> None:
+        self.model_id = model_id
+        self.region = region
+        self.profile = profile
+        self.guardrail_id = guardrail_id
+        self.guardrail_version = guardrail_version
+        self._client = client
+        self.calls: list[dict[str, Any]] = []
+
+    def __repr__(self) -> str:
+        return (
+            f"BedrockModel(model_id={self.model_id!r}, region={self.region!r}, "
+            f"profile={self.profile!r}, guardrail_id={self.guardrail_id!r})"
+        )
+
+    def _bedrock(self) -> Any:
+        if self._client is None:
+            import boto3  # optional dependency: uv sync --group bedrock
+
+            session = boto3.Session(profile_name=self.profile or None, region_name=self.region or None)
+            self._client = session.client("bedrock-runtime")
+        return self._client
+
+    def rationale(self, finding: dict[str, Any]) -> str:
+        self.calls.append(finding)
+        request: dict[str, Any] = {
+            "modelId": self.model_id,
+            "messages": [{"role": "user", "content": [{"text": finding_prompt(finding)}]}],
+            "inferenceConfig": {"maxTokens": 120, "temperature": 0},
+        }
+        if self.guardrail_id:
+            request["guardrailConfig"] = {
+                "guardrailIdentifier": self.guardrail_id,
+                "guardrailVersion": self.guardrail_version or "DRAFT",
+            }
+        response = self._bedrock().converse(**request)
+        stop = response.get("stopReason")
+        if stop in ("guardrail_intervened", "content_filtered"):
+            raise RuntimeError(stop)
+        blocks = response["output"]["message"]["content"]
+        return "".join(block["text"] for block in blocks if block.get("text")).strip()
+
+
+def model_from_env(
+    env: Mapping[str, str] | None = None, http: httpx.Client | None = None
+) -> HttpRationaleModel | BedrockModel | None:
+    """BEDROCK_MODEL_ID wins, then the first configured provider key; with only AWS_PROFILE set the
+    default Bedrock model is used; otherwise no model (the template is used)."""
     env = os.environ if env is None else env
+    bedrock_id = env.get("BEDROCK_MODEL_ID", "").strip()
+    if bedrock_id:
+        return _bedrock_from_env(env, bedrock_id)
     for provider, names, default_model in PROVIDERS:
         for name in names:
             key = env.get(name, "").strip()
             if key:
                 model = env.get("LEDGERPILOT_MODEL", "").strip() or default_model
                 return HttpRationaleModel(provider, key, model, URLS[provider], http=http)
+    if env.get("AWS_PROFILE", "").strip():
+        return _bedrock_from_env(env, DEFAULT_BEDROCK_MODEL_ID)
     return None
+
+
+def _bedrock_from_env(env: Mapping[str, str], model_id: str) -> BedrockModel:
+    return BedrockModel(
+        model_id,
+        region=env.get("AWS_REGION", "").strip(),
+        profile=env.get("AWS_PROFILE", "").strip(),
+        guardrail_id=env.get("BEDROCK_GUARDRAIL_ID", "").strip(),
+        guardrail_version=env.get("BEDROCK_GUARDRAIL_VERSION", "").strip(),
+    )
