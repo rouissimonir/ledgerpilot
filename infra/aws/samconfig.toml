@@ -1,0 +1,16 @@
+version = 0.1
+
+[default.global.parameters]
+stack_name = "ledgerpilot"
+
+[default.build.parameters]
+template_file = "template.yaml"
+
+[default.validate.parameters]
+lint = true
+
+[default.deploy.parameters]
+stack_name = "ledgerpilot"
+confirm_changeset = true
+resolve_s3 = true
+capabilities = "CAPABILITY_IAM"
