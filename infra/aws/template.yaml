@@ -1,0 +1,200 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: LedgerPilot agent API. One Lambda behind an HTTP API, two DynamoDB tables, a scoped role, and a monthly budget.
+
+Parameters:
+  BedrockModelId:
+    Type: String
+    Default: global.amazon.nova-2-lite-v1:0
+    Description: Model or inference profile id passed to Converse. Same value as DEFAULT_BEDROCK_MODEL_ID.
+  FoundationModelId:
+    Type: String
+    Default: amazon.nova-2-lite-v1:0
+    Description: The foundation model behind BedrockModelId (the id without its routing prefix).
+  BudgetEmail:
+    Type: String
+    NoEcho: true
+    Description: Address for the monthly budget alert. Passed at deploy time, never stored in the repo.
+
+Resources:
+  AgentHttpApi:
+    Type: AWS::Serverless::HttpApi
+
+  AgentLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/ledgerpilot-agent-api
+      RetentionInDays: 14
+
+  FindingsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      TableName: ledgerpilot-findings
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: findingId
+          AttributeType: S
+        - AttributeName: listPk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: findingId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: listing
+          KeySchema:
+            - AttributeName: listPk
+              KeyType: HASH
+            - AttributeName: findingId
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  RunsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      TableName: ledgerpilot-runs
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: runId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: runId
+          KeyType: HASH
+
+  AgentRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ledgerpilot-agent
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: BedrockConverse
+                Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                Resource:
+                  - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${BedrockModelId}
+                  - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${FoundationModelId}
+                  - !Sub arn:${AWS::Partition}:bedrock:::foundation-model/${FoundationModelId}
+              - Sid: DynamoFindings
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:Query
+                Resource:
+                  - !GetAtt FindingsTable.Arn
+                  - !Sub ${FindingsTable.Arn}/index/listing
+              - Sid: DynamoRuns
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:Query
+                Resource:
+                  - !GetAtt RunsTable.Arn
+              - Sid: FunctionLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${AgentLogGroup}:log-stream:*
+
+  AgentFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: makefile
+    Properties:
+      FunctionName: ledgerpilot-agent-api
+      CodeUri: ../../agent
+      Handler: ledgerpilot_agent.handler.lambda_handler
+      Runtime: python3.12
+      Architectures:
+        - x86_64
+      Timeout: 30
+      MemorySize: 256
+      Role: !GetAtt AgentRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref AgentLogGroup
+        LogFormat: Text
+      Environment:
+        Variables:
+          BEDROCK_MODEL_ID: !Ref BedrockModelId
+          FINDINGS_TABLE: !Ref FindingsTable
+          RUNS_TABLE: !Ref RunsTable
+          FINDINGS_LIST_INDEX: listing
+      Events:
+        ListFindings:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref AgentHttpApi
+            Path: /findings
+            Method: GET
+            PayloadFormatVersion: "2.0"
+        StartRun:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref AgentHttpApi
+            Path: /runs
+            Method: POST
+            PayloadFormatVersion: "2.0"
+        DecideFinding:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref AgentHttpApi
+            Path: /findings/{id}/decisions
+            Method: POST
+            PayloadFormatVersion: "2.0"
+
+  MonthlyBudget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: ledgerpilot-monthly
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: 10
+          Unit: USD
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref BudgetEmail
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref BudgetEmail
+
+Outputs:
+  ApiUrl:
+    Value: !GetAtt AgentHttpApi.ApiEndpoint
+  FindingsTableName:
+    Value: !Ref FindingsTable
+  RunsTableName:
+    Value: !Ref RunsTable
+  FunctionName:
+    Value: !Ref AgentFunction
