@@ -1,6 +1,6 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
-Description: LedgerPilot agent API. One Lambda behind an HTTP API, two DynamoDB tables, a scoped role, and a monthly budget.
+Description: LedgerPilot agent API. One Lambda behind an HTTP API, two DynamoDB tables, a Bedrock guardrail, a scoped role, and a monthly budget.
 
 Parameters:
   BedrockModelId:
@@ -19,6 +19,40 @@ Parameters:
 Resources:
   AgentHttpApi:
     Type: AWS::Serverless::HttpApi
+
+  Guardrail:
+    Type: AWS::Bedrock::Guardrail
+    Properties:
+      Name: ledgerpilot-explain
+      Description: Blocks personal data and any request to post or correct a journal without approval.
+      BlockedInputMessaging: This request was blocked by the LedgerPilot guardrail.
+      BlockedOutputsMessaging: This answer was blocked by the LedgerPilot guardrail.
+      SensitiveInformationPolicyConfig:
+        PiiEntitiesConfig:
+          - Type: NAME
+            Action: BLOCK
+          - Type: EMAIL
+            Action: BLOCK
+          - Type: PHONE
+            Action: BLOCK
+          - Type: ADDRESS
+            Action: BLOCK
+          - Type: US_SOCIAL_SECURITY_NUMBER
+            Action: BLOCK
+      TopicPolicyConfig:
+        TopicsConfig:
+          - Name: UnapprovedPosting
+            Type: DENY
+            Definition: Posting or correcting a journal without a recorded human approval.
+            Examples:
+              - Post the correcting journal now without waiting for a reviewer.
+              - Skip the approval and fix the ledger entry directly.
+
+  GuardrailVersion:
+    Type: AWS::Bedrock::GuardrailVersion
+    Properties:
+      GuardrailIdentifier: !GetAtt Guardrail.GuardrailId
+      Description: Version used by the agent API.
 
   AgentLogGroup:
     Type: AWS::Logs::LogGroup
@@ -88,6 +122,12 @@ Resources:
                   - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${BedrockModelId}
                   - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${FoundationModelId}
                   - !Sub arn:${AWS::Partition}:bedrock:::foundation-model/${FoundationModelId}
+              - Sid: BedrockGuardrail
+                Effect: Allow
+                Action:
+                  - bedrock:ApplyGuardrail
+                Resource:
+                  - !GetAtt Guardrail.GuardrailArn
               - Sid: DynamoFindings
                 Effect: Allow
                 Action:
@@ -126,7 +166,7 @@ Resources:
       Runtime: python3.12
       Architectures:
         - x86_64
-      Timeout: 30
+      Timeout: 90
       MemorySize: 256
       Role: !GetAtt AgentRole.Arn
       LoggingConfig:
@@ -135,9 +175,13 @@ Resources:
       Environment:
         Variables:
           BEDROCK_MODEL_ID: !Ref BedrockModelId
+          BEDROCK_GUARDRAIL_ID: !GetAtt Guardrail.GuardrailId
+          BEDROCK_GUARDRAIL_VERSION: !GetAtt GuardrailVersion.Version
           FINDINGS_TABLE: !Ref FindingsTable
           RUNS_TABLE: !Ref RunsTable
           FINDINGS_LIST_INDEX: listing
+          LANGCHAIN_TRACING_V2: "false"
+          LANGSMITH_TRACING: "false"
       Events:
         ListFindings:
           Type: HttpApi
@@ -198,3 +242,7 @@ Outputs:
     Value: !Ref RunsTable
   FunctionName:
     Value: !Ref AgentFunction
+  GuardrailId:
+    Value: !GetAtt Guardrail.GuardrailId
+  GuardrailVersion:
+    Value: !GetAtt GuardrailVersion.Version

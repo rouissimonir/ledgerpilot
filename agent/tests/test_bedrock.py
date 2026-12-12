@@ -92,6 +92,16 @@ def test_a_reply_citing_another_amount_stores_the_template():
 def test_a_good_reply_is_stored_as_model_text():
     model = BedrockModel("m", client=FakeConverse())
     assert explain_finding(FINDING, model) == Explanation("MISSING_ENTRY on 2000, 1000 for 12000 USD.", "model")
+    assert model.last_stop_reason == "end_turn"
+
+
+def test_the_stop_reason_is_kept_when_the_guardrail_blocks():
+    model = BedrockModel("m", guardrail_id="gr-1", client=FakeConverse(stop="guardrail_intervened"))
+    explain_finding(FINDING, model)
+    assert model.last_stop_reason == "guardrail_intervened"
+    model._client = FakeConverse(error=ConnectionError("no route"))
+    explain_finding(FINDING, model)
+    assert model.last_stop_reason is None
 
 
 def test_boto3_is_not_needed_until_the_first_call(monkeypatch):
