@@ -55,6 +55,14 @@ public class FindingRepository {
                 .stream().findFirst();
     }
 
+    /** Every finding in the closed type order, then by id. Same columns as one finding: no rationale. */
+    @Transactional(readOnly = true)
+    public List<FindingRow> list() {
+        String[] typeOrder = Arrays.stream(FindingType.values()).map(Enum::name).toArray(String[]::new);
+        return jdbc.query("SELECT " + COLUMNS + " FROM finding ORDER BY array_position(?::text[], type::text), id",
+                FindingRepository::map, (Object) typeOrder);
+    }
+
     @Transactional(propagation = Propagation.MANDATORY)
     public void decide(UUID id, FindingStatus status, String actor, Instant decidedAt) {
         jdbc.update("UPDATE finding SET status = ?, decision_actor = ?, decided_at = ? WHERE id = ?",
