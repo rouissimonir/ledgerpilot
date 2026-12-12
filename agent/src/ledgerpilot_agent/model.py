@@ -144,6 +144,8 @@ class BedrockModel:
         self.guardrail_version = guardrail_version
         self._client = client
         self.calls: list[dict[str, Any]] = []
+        # The Converse stopReason of the last call, or None when the call never returned.
+        self.last_stop_reason: str | None = None
 
     def __repr__(self) -> str:
         return (
@@ -161,6 +163,7 @@ class BedrockModel:
 
     def rationale(self, finding: dict[str, Any]) -> str:
         self.calls.append(finding)
+        self.last_stop_reason = None
         request: dict[str, Any] = {
             "modelId": self.model_id,
             "messages": [{"role": "user", "content": [{"text": finding_prompt(finding)}]}],
@@ -173,6 +176,7 @@ class BedrockModel:
             }
         response = self._bedrock().converse(**request)
         stop = response.get("stopReason")
+        self.last_stop_reason = stop
         if stop in ("guardrail_intervened", "content_filtered"):
             raise RuntimeError(stop)
         blocks = response["output"]["message"]["content"]

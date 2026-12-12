@@ -6,9 +6,16 @@ import sys
 from decimal import Decimal
 from pathlib import Path
 
+import httpx
+import pytest
 import yaml
+from test_bedrock import FakeConverse
 
-from ledgerpilot_agent.handler import handle
+from ledgerpilot_agent.explain import template as rationale_template
+from ledgerpilot_agent.handler import handle, load_snapshot
+from ledgerpilot_agent.model import BedrockModel, finding_prompt
+from ledgerpilot_agent.scan import scan
+from ledgerpilot_agent.tools import LedgerClient
 from ledgerpilot_agent.redact import LOG_ALLOWLIST, allow, log_event
 from ledgerpilot_agent.store import DynamoFindingStore, store_from_env
 
@@ -39,12 +46,54 @@ class FakeTable:
         return {"Items": [dict(row) for row in rows]}
 
 
+class ConditionFailed(Exception):
+    """Shaped like botocore's ClientError for a failed condition."""
+
+    response = {"Error": {"Code": "ConditionalCheckFailedException"}}
+
+
+class Throttled(Exception):
+    response = {"Error": {"Code": "ProvisionedThroughputExceededException"}}
+
+
+def _put_item(self, Item):  # noqa: N803 - boto3's spelling
+    for value in Item.values():
+        assert not isinstance(value, float), "DynamoDB rejects floats"
+    self.items[Item[self.key]] = json.loads(json.dumps(Item))
+
+
+def _get_item(self, Key):  # noqa: N803
+    item = self.items.get(Key[self.key])
+    return {"Item": dict(item)} if item is not None else {}
+
+
+def _update_item(self, Key, ExpressionAttributeValues, ReturnValues, **request):  # noqa: N803
+    self.updates.append(request)
+    if self.fail_with is not None:
+        raise self.fail_with
+    item = self.items.get(Key[self.key])
+    if item is None or item.get("status") != ExpressionAttributeValues[":proposed"]:
+        raise ConditionFailed()
+    item.update(status=ExpressionAttributeValues[":decision"], decision=ExpressionAttributeValues[":decision"],
+                actor=ExpressionAttributeValues[":actor"], decidedAt=ExpressionAttributeValues[":decidedAt"])
+    return {"Attributes": dict(item)}
+
+
+FakeTable.put_item = _put_item
+FakeTable.get_item = _get_item
+FakeTable.update_item = _update_item
+FakeTable.updates = None
+FakeTable.fail_with = None
+
+
 class FakeDynamo:
     def __init__(self, findings=None, page_size=None):
         self.tables = {
             "findings": FakeTable("findingId", findings, page_size),
             "runs": FakeTable("runId"),
         }
+        for table in self.tables.values():
+            table.updates = []
 
     def Table(self, name):  # noqa: N802 - boto3's spelling
         return self.tables[name]
@@ -93,16 +142,171 @@ def test_listing_follows_every_page():
     assert len(dynamo.tables["findings"].queries) == 3
 
 
-def test_runs_and_decisions_are_not_implemented_yet_and_echo_nothing():
-    body = json.dumps({"description": "Invoice 1042", "memo": "m", "prompt": "p"})
-    for path in ("/runs", "/findings/abc/decisions"):
-        dynamo = FakeDynamo()
-        response = handle(event("POST", path, body), store=store(dynamo))
-        assert response["statusCode"] == 501
-        assert json.loads(response["body"]) == {"error": "NOT_IMPLEMENTED"}
-        for text in ("description", "memo", "prompt", "Invoice"):
-            assert text not in response["body"]
-        assert dynamo.tables["findings"].queries == []
+SNAPSHOT = json.loads((ROOT / "agent" / "evals" / "fixtures" / "snapshot-v1.json").read_text())
+
+
+class Recorder:
+    def __init__(self):
+        self.lines: list[dict] = []
+        self.raw: list[str] = []
+
+    def __call__(self, record):
+        line = allow(record)
+        self.lines.append(line)
+        self.raw.append(json.dumps(line, sort_keys=True))
+        return line
+
+
+def run(dynamo, model, log=None):
+    log = log or Recorder()
+    response = handle(event("POST", "/runs", json.dumps({"description": "Invoice 1042", "memo": "m"})),
+                      store=store(dynamo), model=model, snapshot=SNAPSHOT, log=log)
+    return response, log
+
+
+def test_a_run_stores_one_run_and_every_scanner_finding():
+    dynamo = FakeDynamo()
+    response, log = run(dynamo, BedrockModel("m", client=FakeConverse()))
+    assert response["statusCode"] == 201
+    body = json.loads(response["body"])
+    expected = [f.to_dict() for f in scan(SNAPSHOT)]
+    assert len(expected) == 10
+    assert [(f["type"], f["accountCodes"], f["amountMinor"]) for f in body["findings"]] == [
+        (f["type"], f["accountCodes"], f["amountMinor"]) for f in expected]
+
+    (run_item,) = dynamo.tables["runs"].items.values()
+    assert run_item["runId"] == body["runId"]
+    assert run_item["findingIds"] == [f["findingId"] for f in body["findings"]]
+    assert run_item["findingCount"] == 10 and run_item["modelId"] == "m"
+
+    stored = dynamo.tables["findings"].items
+    assert len(stored) == 10
+    for item in stored.values():
+        assert item["status"] == "PROPOSED" and item["listPk"] == "FINDING" and item["runId"] == body["runId"]
+        assert isinstance(item["amountMinor"], int)
+        for key in ("description", "memo", "prompt"):
+            assert key not in json.dumps(item)
+
+    assert len(log.lines) == 11  # one per finding, one for the run
+    assert log.lines[-1] == {"runId": body["runId"], "modelId": "m"}
+    for line in log.lines:
+        assert set(line) <= set(LOG_ALLOWLIST)
+    for raw in log.raw:
+        for text in ("description", "memo", "prompt", "rationale", "Invoice", "evidence"):
+            assert text not in raw
+
+
+def test_a_reply_citing_another_amount_stores_the_template():
+    dynamo = FakeDynamo()
+    response, _ = run(dynamo, BedrockModel("m", client=FakeConverse(text="Off by 99999 USD.")))
+    for finding in json.loads(response["body"])["findings"]:
+        assert finding["source"] == "template"
+        assert finding["rationale"] == rationale_template(finding)
+
+
+def test_a_guardrail_block_stores_the_template_and_logs_the_action_not_the_prompt():
+    dynamo = FakeDynamo()
+    model = BedrockModel("m", guardrail_id="gr-1", client=FakeConverse(stop="guardrail_intervened"))
+    response, log = run(dynamo, model)
+    findings = json.loads(response["body"])["findings"]
+    assert {f["source"] for f in findings} == {"template"}
+    assert {line["guardrailAction"] for line in log.lines if "findingId" in line} == {"guardrail_intervened"}
+    prompts = [finding_prompt(f.to_dict()) for f in scan(SNAPSHOT)]
+    joined = "\n".join(log.raw)
+    for prompt in prompts:
+        assert prompt not in joined
+    assert "You explain" not in joined
+
+
+def test_without_a_model_the_run_still_stores_the_template():
+    dynamo = FakeDynamo()
+    response, log = run(dynamo, None)
+    assert response["statusCode"] == 201
+    assert {line.get("guardrailAction") for line in log.lines if "findingId" in line} == {"SKIPPED"}
+
+
+def test_listing_returns_the_rows_a_run_wrote():
+    dynamo = FakeDynamo()
+    assert json.loads(handle(event("GET", "/findings"), store=store(dynamo))["body"]) == {"findings": []}
+    response, _ = run(dynamo, BedrockModel("m", client=FakeConverse()))
+    ids = sorted(f["findingId"] for f in json.loads(response["body"])["findings"])
+    listed = json.loads(handle(event("GET", "/findings"), store=store(dynamo))["body"])["findings"]
+    assert sorted(f["findingId"] for f in listed) == ids
+    assert all("evidence" not in f and "listPk" not in f for f in listed)
+
+
+def decide(dynamo, finding_id, body, log=None):
+    payload = body if isinstance(body, str) else json.dumps(body)
+    request = event("POST", f"/findings/{finding_id}/decisions", payload)
+    request["pathParameters"] = {"id": finding_id}
+    return handle(request, store=store(dynamo), log=log or Recorder())
+
+
+def seeded():
+    dynamo = FakeDynamo()
+    response, _ = run(dynamo, None)
+    return dynamo, [f["findingId"] for f in json.loads(response["body"])["findings"]]
+
+
+def test_a_decision_updates_the_row_and_never_calls_the_ledger(monkeypatch):
+    def refuse(*args, **kwargs):
+        raise AssertionError("the cloud decision must not reach the ledger")
+
+    monkeypatch.setattr(httpx.Client, "post", refuse)
+    monkeypatch.setattr(httpx.Client, "get", refuse)
+    monkeypatch.setattr(LedgerClient, "decide", refuse)
+    monkeypatch.setattr(LedgerClient, "correct", refuse)
+
+    dynamo, ids = seeded()
+    approved, rejected = ids[0], ids[1]
+    log = Recorder()
+    response = decide(dynamo, approved, {"decision": "APPROVED", "actor": "  monir "}, log)
+    assert response["statusCode"] == 200
+    assert json.loads(response["body"]) == {"findingId": approved, "status": "APPROVED", "actor": "monir"}
+    row = dynamo.tables["findings"].items[approved]
+    assert (row["status"], row["decision"], row["actor"]) == ("APPROVED", "APPROVED", "monir")
+    assert row["decidedAt"]
+    assert log.lines == [{"findingId": approved, "decision": "APPROVED", "runId": row["runId"]}]
+
+    before = dict(row)
+    again = decide(dynamo, approved, {"decision": "REJECTED", "actor": "someone"})
+    assert again["statusCode"] == 409
+    assert json.loads(again["body"])["code"] == "DECISION_CONFLICT"
+    assert dynamo.tables["findings"].items[approved] == before
+
+    assert decide(dynamo, rejected, {"decision": "REJECTED", "actor": "monir"})["statusCode"] == 200
+    assert dynamo.tables["findings"].items[rejected]["status"] == "REJECTED"
+    assert decide(dynamo, rejected, {"decision": "REJECTED", "actor": "monir"})["statusCode"] == 409
+    assert "CORRECTED" not in json.dumps(list(dynamo.tables["findings"].items.values()))
+
+
+def test_unknown_and_malformed_decisions():
+    dynamo, ids = seeded()
+    assert decide(dynamo, "no-such-id", {"decision": "APPROVED", "actor": "monir"})["statusCode"] == 404
+    for body in ({"decision": "APPROVED", "actor": "  "}, {"decision": "MAYBE", "actor": "monir"},
+                 {"decision": "APPROVED"}, {"decision": "APPROVED", "actor": "x" * 256}, "not json", "[]"):
+        response = decide(dynamo, ids[0], body)
+        assert response["statusCode"] == 400, body
+        assert json.loads(response["body"])["code"] == "MALFORMED_REQUEST"
+    assert dynamo.tables["findings"].items[ids[0]]["status"] == "PROPOSED"
+
+
+def test_other_dynamo_errors_are_not_reported_as_conflicts():
+    dynamo, ids = seeded()
+    dynamo.tables["findings"].fail_with = Throttled()
+    with pytest.raises(Throttled):
+        decide(dynamo, ids[0], {"decision": "APPROVED", "actor": "monir"})
+
+
+def test_the_bundled_snapshot_is_the_eval_fixture(tmp_path, monkeypatch):
+    copy = tmp_path / "snapshot-v1.json"
+    copy.write_text(json.dumps(SNAPSHOT))
+    monkeypatch.setenv("SNAPSHOT_PATH", str(copy))
+    assert load_snapshot() == SNAPSHOT
+    recipe = "\n".join(line for line in (ROOT / "agent" / "Makefile").read_text().splitlines()
+                       if line.startswith("\t"))
+    assert "evals/fixtures/snapshot-v1.json" in recipe
+    assert "httpx==" in recipe and "langgraph" not in recipe and "boto3" not in recipe
 
 
 def test_unknown_routes_and_the_correction_path_are_404():
@@ -198,6 +402,10 @@ def test_role_resources_are_scoped_arns_and_there_is_no_scan():
             assert resource != "*"
             assert isinstance(resource, dict), resource  # every ARN is built from the stack's own resources
     actions = {a for s in found for a in s["Action"]}
+    assert actions == {"bedrock:InvokeModel", "bedrock:ApplyGuardrail", "dynamodb:GetItem", "dynamodb:PutItem",
+                       "dynamodb:UpdateItem", "dynamodb:Query", "logs:CreateLogStream", "logs:PutLogEvents"}
+    guardrail = next(s for s in found if "bedrock:ApplyGuardrail" in s["Action"])
+    assert guardrail["Resource"] == [{"Fn::GetAtt": ["Guardrail", "GuardrailArn"]}]
     assert "dynamodb:Query" in actions
     assert not any(a.endswith(":*") or a == "*" for a in actions)
     assert "dynamodb:Scan" not in actions
@@ -233,3 +441,17 @@ def test_model_id_default_matches_the_client_default():
     assert params["BedrockModelId"]["Default"] == DEFAULT_BEDROCK_MODEL_ID
     assert DEFAULT_BEDROCK_MODEL_ID.endswith(params["FoundationModelId"]["Default"])
     assert params["BudgetEmail"]["NoEcho"] is True and "Default" not in params["BudgetEmail"]
+
+
+def test_function_environment_carries_the_guardrail_and_no_credentials():
+    doc = template()
+    variables = doc["Resources"]["AgentFunction"]["Properties"]["Environment"]["Variables"]
+    assert set(variables) == {"BEDROCK_MODEL_ID", "BEDROCK_GUARDRAIL_ID", "BEDROCK_GUARDRAIL_VERSION", "FINDINGS_TABLE",
+                              "RUNS_TABLE", "FINDINGS_LIST_INDEX", "LANGCHAIN_TRACING_V2", "LANGSMITH_TRACING"}
+    assert variables["BEDROCK_GUARDRAIL_ID"] == {"Fn::GetAtt": ["Guardrail", "GuardrailId"]}
+    assert variables["LANGCHAIN_TRACING_V2"] == "false" and variables["LANGSMITH_TRACING"] == "false"
+    guardrail = doc["Resources"]["Guardrail"]["Properties"]
+    pii = {entry["Type"] for entry in guardrail["SensitiveInformationPolicyConfig"]["PiiEntitiesConfig"]}
+    assert {"NAME", "EMAIL", "PHONE", "ADDRESS", "US_SOCIAL_SECURITY_NUMBER"} <= pii
+    (topic,) = guardrail["TopicPolicyConfig"]["TopicsConfig"]
+    assert (topic["Name"], topic["Type"]) == ("UnapprovedPosting", "DENY")
