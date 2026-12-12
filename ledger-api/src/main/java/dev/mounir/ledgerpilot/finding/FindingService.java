@@ -51,6 +51,11 @@ public class FindingService {
         return findings.findById(id).map(FindingResponse::of).orElseThrow(FindingNotFoundException::new);
     }
 
+    @Transactional(readOnly = true)
+    public List<FindingResponse> list() {
+        return findings.list().stream().map(FindingResponse::of).toList();
+    }
+
     /** Evidence may carry ids and the two figures, nothing else: no free text reaches the table. */
     private static List<String> validate(ProposeFindingRequest request) {
         if (request == null

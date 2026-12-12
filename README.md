@@ -35,13 +35,13 @@ What exists today:
 - `GET /accounts/{code}/balance` reads the stored `account_balance` row. It does not add up postings. An unknown code returns 404 `NOT_FOUND`.
 - `GET /transactions/{id}` returns one stored journal: `transactionId`, `externalRef`, `occurredAt`, `correctsFindingId`, and its postings (debits first, then by account code). It never returns the description. An unknown id is 404 `NOT_FOUND`; an id that is not a UUID is 400 `MALFORMED_REQUEST`.
 - `GET /reconcile/snapshot` returns everything the scanner reads in one read-only, `REPEATABLE READ` transaction: every stored `account_balance` row, every journal with its postings, and every source document. See [Reconciliation snapshot](#reconciliation-snapshot).
-- `POST /findings` stores a scanner finding as `PROPOSED` and writes a `ledger.reconciliation.proposed` outbox event. `GET /findings/{id}` reads it back without the rationale or the evidence figures.
+- `POST /findings` stores a scanner finding as `PROPOSED` and writes a `ledger.reconciliation.proposed` outbox event. `GET /findings/{id}` reads it back without the rationale or the evidence figures, and `GET /findings` lists every finding with the same fields, in the scanner's type order.
 - `POST /findings/{id}/decisions` records `APPROVED` or `REJECTED` with the person's name, once; a second decision is 409 `DECISION_CONFLICT`. It writes a `ledger.reconciliation.decided` event and never a journal.
 - `POST /findings/{id}/correction` applies an approved finding. The body is ignored. See [Approval gate](#approval-gate).
 - `GET /actuator/health/readiness` is up after Flyway has migrated.
 - `agent/` is a Python 3.12 package (`ledgerpilot_agent`, managed with `uv`) with an `httpx` `LedgerClient`, the deterministic scanner, a LangGraph graph, and a CLI: `python -m ledgerpilot_agent balance 1100`, `snapshot`, `scan`, `run`, `decide`, and `resume`.
 
-What is planned, and not built yet: a model inside the graph's explanation step, a one-page approval UI, and a cloud path for the agent API.
+A one-page approval UI (`ui/index.html`, see [Review in the browser](#review-in-the-browser)) runs against the local API. The cloud path for the agent API is written as a SAM stack in [`infra/aws`](infra/aws/README.md) and is not deployed yet. Still planned: a model inside the graph's explanation step.
 
 ### Data model
 
@@ -787,6 +787,24 @@ A fresh `scan` after this still lists 10 findings, `MISSING_ENTRY` included. The
 ```bash
 docker compose down
 ```
+
+### Review in the browser
+
+`ui/index.html` is one static page for the same review against the local API. Serve it on port 8088 (the only origins the API allows, besides `127.0.0.1:8088`); it does not work from `file://`:
+
+```bash
+python3 -m http.server 8088 --directory ui
+```
+
+Open http://localhost:8088. A banner says it is a demo with no authentication. The page lists `GET /findings` (type, account codes, `amountMinor` as the integer, currency, status, actor, correction transaction) with Approve and Reject on each `PROPOSED` row.
+
+- Approve records `APPROVED` with the reviewer name, then calls `POST /findings/{id}/correction` with `{}`. The server builds the postings and the `corr-{findingId}` key. If the decision returns 409, the page stops and never calls correction.
+- Reject only records `REJECTED`.
+- A row locks on the first click, before any request, and a decided row has no active buttons. The API's 409s back that up, so a second click never posts a second journal.
+
+A finding the page has already applied should not also be `resume`d: `resume` calls correction, gets 409 `FINDING_NOT_APPROVED`, prints that code, and posts nothing.
+
+The browser check has not been run yet. On a freshly reset ledger after `run`: ten `PROPOSED` rows; Reject on `DUPLICATE_EVENT` keeps `13|26`; Approve on `MISSING_ENTRY` gives `14|28` with one `corr-{id}` key; a second click on either row changes nothing.
 
 ## Status
 

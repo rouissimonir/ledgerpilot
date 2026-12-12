@@ -41,6 +41,9 @@ management:
       show-details: never
 
 ledgerpilot:
+  ui:
+    # The local review page. Never "*" and never "null" (a file:// page).
+    origins: ${LEDGERPILOT_UI_ORIGINS:http://localhost:8088,http://127.0.0.1:8088}
   outbox:
     publisher:
       # The poller publishes unpublished outbox rows to Kafka. Tests that have no broker turn it off.

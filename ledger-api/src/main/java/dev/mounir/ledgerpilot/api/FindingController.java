@@ -2,6 +2,7 @@ package dev.mounir.ledgerpilot.api;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.UUID;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -43,6 +44,12 @@ public class FindingController {
             produces = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<FindingResponse> propose(@RequestBody ProposeFindingRequest request) {
         return ResponseEntity.status(HttpStatus.CREATED).body(findings.propose(request));
+    }
+
+    /** Every finding, with the same fields as one finding: no rationale and no evidence. */
+    @GetMapping(path = "/findings", produces = MediaType.APPLICATION_JSON_VALUE)
+    public List<FindingResponse> list() {
+        return findings.list();
     }
 
     @GetMapping(path = "/findings/{id}", produces = MediaType.APPLICATION_JSON_VALUE)

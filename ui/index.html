@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LedgerPilot review</title>
+<style>
+  body { font: 14px/1.4 system-ui, sans-serif; margin: 0; color: #1d2433; background: #f6f7f9; }
+  .banner { background: #fde68a; color: #5b3a00; padding: 10px 16px; font-weight: 600; }
+  main { padding: 16px; max-width: 1100px; margin: 0 auto; }
+  .bar { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }
+  table { width: 100%; border-collapse: collapse; background: #fff; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #e3e6eb; vertical-align: top; }
+  th { background: #eef0f4; font-weight: 600; }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .status { font-weight: 600; }
+  .error { color: #a40e26; min-height: 1.4em; }
+  button { padding: 4px 10px; }
+  button:disabled { opacity: .45; }
+</style>
+</head>
+<body>
+<div class="banner" id="banner">Demo. No authentication. Seed data only.</div>
+<main>
+  <div class="bar">
+    <label>Reviewer <input id="actor" required maxlength="255" value="monir"></label>
+    <button id="refresh" type="button">Refresh</button>
+    <span id="summary"></span>
+  </div>
+  <p class="error" id="error" role="alert"></p>
+  <table>
+    <thead>
+      <tr>
+        <th>Type</th><th>Accounts</th><th>Amount (minor units)</th><th>Currency</th>
+        <th>Status</th><th>Actor</th><th>Correction transaction</th><th></th>
+      </tr>
+    </thead>
+    <tbody id="rows"></tbody>
+  </table>
+</main>
+<script>
+"use strict";
+// Talks only to the local ledger API. Approve records the decision, then asks the server to apply
+// the stored repair with an empty body; the server builds the postings and the idempotency key.
+const API = "http://localhost:8080";
+const findings = new Map();   // findingId -> finding, as GET /findings returns it
+const busy = new Set();       // findingIds with a click in flight
+
+const rowsEl = document.getElementById("rows");
+const errorEl = document.getElementById("error");
+const actorEl = document.getElementById("actor");
+
+function showError(text) { errorEl.textContent = text || ""; }
+
+async function request(method, path, body) {
+  const options = { method, headers: { Accept: "application/json" } };
+  if (body !== undefined) {
+    options.headers["Content-Type"] = "application/json";
+    options.body = JSON.stringify(body);
+  }
+  const response = await fetch(API + path, options);
+  let data = null;
+  try { data = await response.json(); } catch (ignored) { data = null; }
+  return { status: response.status, ok: response.ok, data };
+}
+
+function describe(result) {
+  const code = result.data && result.data.code ? result.data.code : "HTTP " + result.status;
+  const message = result.data && result.data.message ? ": " + result.data.message : "";
+  return code + message;
+}
+
+function cell(text, className) {
+  const td = document.createElement("td");
+  td.textContent = text === null || text === undefined ? "" : String(text);
+  if (className) td.className = className;
+  return td;
+}
+
+function render() {
+  rowsEl.replaceChildren();
+  let proposed = 0;
+  for (const finding of findings.values()) {
+    if (finding.status === "PROPOSED") proposed += 1;
+    const tr = document.createElement("tr");
+    tr.append(
+      cell(finding.type),
+      cell((finding.accountCodes || []).join(", ")),
+      cell(finding.amountMinor, "num"),
+      cell(finding.currency),
+      cell(finding.status, "status"),
+      cell(finding.actor),
+      cell(finding.correctionTransactionId),
+    );
+    const actions = document.createElement("td");
+    const open = finding.status === "PROPOSED" && !busy.has(finding.findingId);
+    for (const [label, handler] of [["Approve", approve], ["Reject", reject]]) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = label;
+      button.disabled = !open;
+      button.addEventListener("click", () => handler(finding.findingId));
+      actions.append(button);
+    }
+    tr.append(actions);
+    rowsEl.append(tr);
+  }
+  document.getElementById("summary").textContent = findings.size + " findings, " + proposed + " proposed";
+}
+
+async function refresh() {
+  showError("");
+  try {
+    const result = await request("GET", "/findings");
+    if (!result.ok) { showError(describe(result)); return; }
+    findings.clear();
+    for (const finding of result.data) findings.set(finding.findingId, finding);
+    render();
+  } catch (error) {
+    showError("The ledger API is not reachable at " + API + ".");
+  }
+}
+
+async function redraw(id) {
+  const result = await request("GET", "/findings/" + encodeURIComponent(id));
+  if (result.ok) findings.set(id, result.data);
+}
+
+function actor() {
+  const name = actorEl.value.trim();
+  if (!name || name.length > 255) { showError("Enter a reviewer name (1 to 255 characters)."); return null; }
+  return name;
+}
+
+// Takes the row lock synchronously, before any await, so a double click cannot start a second request.
+function lock(id) {
+  const finding = findings.get(id);
+  if (!finding || finding.status !== "PROPOSED" || busy.has(id)) return false;
+  busy.add(id);
+  render();
+  return true;
+}
+
+async function approve(id) {
+  const name = actor();
+  if (name === null || !lock(id)) return;
+  showError("");
+  try {
+    const decided = await request("POST", "/findings/" + encodeURIComponent(id) + "/decisions",
+      { decision: "APPROVED", actor: name });
+    if (!decided.ok) {
+      showError(describe(decided));   // a 409 stops here: correction is never called
+      return;
+    }
+    const applied = await request("POST", "/findings/" + encodeURIComponent(id) + "/correction", {});
+    if (applied.status !== 200 && applied.status !== 201) showError(describe(applied));
+  } catch (error) {
+    showError("The ledger API is not reachable at " + API + ".");
+  } finally {
+    try { await redraw(id); } catch (ignored) { /* the row keeps its last known state */ }
+    busy.delete(id);
+    render();
+  }
+}
+
+async function reject(id) {
+  const name = actor();
+  if (name === null || !lock(id)) return;
+  showError("");
+  try {
+    const decided = await request("POST", "/findings/" + encodeURIComponent(id) + "/decisions",
+      { decision: "REJECTED", actor: name });
+    if (!decided.ok) showError(describe(decided));
+  } catch (error) {
+    showError("The ledger API is not reachable at " + API + ".");
+  } finally {
+    try { await redraw(id); } catch (ignored) { /* the row keeps its last known state */ }
+    busy.delete(id);
+    render();
+  }
+}
+
+document.getElementById("refresh").addEventListener("click", refresh);
+
+if (location.protocol === "file:") {
+  showError("Open http://localhost:8088 (python3 -m http.server 8088 --directory ui). This page does not work from a file.");
+  document.getElementById("refresh").disabled = true;
+} else {
+  refresh();
+}
+</script>
+</body>
+</html>
