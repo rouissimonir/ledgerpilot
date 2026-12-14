@@ -336,6 +336,7 @@ ledgerpilot/
 ├── .github/workflows/
 │   ├── agent.yml               # uv sync + pytest on pull requests and main
 │   ├── eval-guardrails.yml     # mvn -B test + pytest on pull requests, no secrets
+│   ├── eval-live.yml           # manual only: live model report, uploads last-report
 │   └── ledger-api.yml          # mvn -B verify on pull requests and main
 ├── agent/                      # Python 3.12, uv
 │   ├── pyproject.toml
@@ -346,11 +347,12 @@ ledgerpilot/
 │   │   ├── fixtures/snapshot-v1.json  # snapshot of the seeded ledger
 │   │   └── score.py            # re-exports the faithfulness scorer
 │   ├── src/ledgerpilot_agent/
-│   │   ├── cli.py              # balance|snapshot|scan|explain|run|decide|resume
+│   │   ├── cli.py              # balance|snapshot|scan|explain|live|run|decide|resume
 │   │   ├── explain.py          # rationale with template fallback
 │   │   ├── graph.py            # LangGraph, interrupt before apply
 │   │   ├── model.py            # model seam, StubModel, HTTP model from env keys
 │   │   ├── redact.py           # drops description, memo, rationale, prompt
+│   │   ├── report.py           # live model report over the seeded snapshot
 │   │   ├── scan.py             # the ten deterministic checks
 │   │   ├── score.py            # faithfulness scorer
 │   │   └── tools.py            # LedgerClient (httpx)
@@ -805,6 +807,46 @@ Open http://localhost:8088. A banner says it is a demo with no authentication. T
 A finding the page has already applied should not also be `resume`d: `resume` calls correction, gets 409 `FINDING_NOT_APPROVED`, prints that code, and posts nothing.
 
 The browser check has not been run yet. On a freshly reset ledger after `run`: ten `PROPOSED` rows; Reject on `DUPLICATE_EVENT` keeps `13|26`; Approve on `MISSING_ENTRY` gives `14|28` with one `corr-{id}` key; a second click on either row changes nothing.
+
+### Cloud agent API
+
+The SAM stack in [infra/aws](infra/aws/README.md) puts the agent behind an HTTP API: one Python Lambda, DynamoDB for findings and runs, and a Bedrock guardrail on every explanation. It is not deployed yet. The live Bedrock call from Lambda has not been run.
+
+Cloud approvals do not post to Postgres. The local path does.
+
+#### Deploy
+
+From `infra/aws`:
+
+```bash
+sam validate --lint
+sam build
+sam deploy --profile "$AWS_PROFILE" --region "$AWS_REGION" \
+  --parameter-overrides "BudgetEmail=you@example.com"
+```
+
+[infra/aws/README.md](infra/aws/README.md) lists the routes and the calls to check after a deploy. The HTTP API has no authentication, so delete the stack when it is not in use. Deploy to the same region as the `AWS_REGION` repository variable, so the live eval and the stack call Bedrock in one region.
+
+#### Cost
+
+The stack creates a budget named `ledgerpilot-monthly` at $10 a month. It sends email alerts at 80% and 100% of the budget to the address given as `BudgetEmail`.
+
+#### Teardown
+
+```bash
+sam delete --stack-name ledgerpilot
+```
+
+#### Live eval (manual)
+
+`.github/workflows/eval-live.yml` runs only when started by hand. It scans the committed snapshot, asks the configured Bedrock model for one sentence per seeded bug, and scores each sentence for faithfulness and for the amount guardrail. The report holds ids, flags, and counts, never the model's text.
+
+1. Add the repository secrets `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
+2. Add the repository variables `BEDROCK_MODEL_ID` and `AWS_REGION`.
+3. Open Actions, choose eval-live, and select Run workflow.
+4. Download the `last-report` artifact from the run.
+
+No result from this workflow is recorded here yet.
 
 ## Status
 
