@@ -13,3 +13,4 @@ __pycache__/
 *.pyc
 *.sqlite
 .aws-sam/
+agent/evals/last-report.json
