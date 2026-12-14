@@ -1,0 +1,56 @@
+name: eval-live
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: agent
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          cache-dependency-glob: agent/uv.lock
+
+      - name: Install
+        run: uv sync --locked --group bedrock
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Check the repository variables are set
+        env:
+          BEDROCK_MODEL_ID: ${{ vars.BEDROCK_MODEL_ID }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+        run: |
+          test -n "$BEDROCK_MODEL_ID" || { echo "repository variable BEDROCK_MODEL_ID is empty"; exit 1; }
+          test -n "$AWS_REGION" || { echo "repository variable AWS_REGION is empty"; exit 1; }
+
+      - name: Live report
+        env:
+          BEDROCK_MODEL_ID: ${{ vars.BEDROCK_MODEL_ID }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          LANGCHAIN_TRACING_V2: "false"
+          LANGSMITH_TRACING: "false"
+        run: >
+          uv run python -m ledgerpilot_agent live
+          --file evals/fixtures/snapshot-v1.json
+          --cases evals/dataset/v1/cases.yaml
+          --report evals/last-report.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: last-report
+          path: agent/evals/last-report.json
+          if-no-files-found: error
