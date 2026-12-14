@@ -10,6 +10,7 @@ import httpx
 
 from ledgerpilot_agent.explain import explain_finding
 from ledgerpilot_agent.model import RationaleModel, model_from_env
+from ledgerpilot_agent.report import live_report
 from ledgerpilot_agent.scan import scan
 from ledgerpilot_agent.tools import LedgerApiError, LedgerClient
 
@@ -34,6 +35,11 @@ def main(
     explain_cmd = commands.add_parser("explain", help="explain one finding through the configured model key")
     explain_cmd.add_argument("--type", required=True, dest="finding_type", help="finding type, for example MISSING_ENTRY")
     explain_cmd.add_argument("--file", help="scan a saved snapshot JSON instead of calling the API")
+
+    live = commands.add_parser("live", help="explain the ten seeded bugs through the configured model and write a report")
+    live.add_argument("--file", required=True, help="saved snapshot JSON to scan")
+    live.add_argument("--cases", default="evals/dataset/v1/cases.yaml", help="seeded cases (default: %(default)s)")
+    live.add_argument("--report", default="evals/last-report.json", help="report file to write (default: %(default)s)")
 
     run = commands.add_parser("run", help="scan, propose every finding, and stop before apply")
     run.add_argument("--thread", required=True, help="thread id to resume later")
@@ -62,6 +68,8 @@ def main(
                 print(json.dumps(finding.to_dict()))
         elif args.command == "explain":
             return _explain(client, args, model)
+        elif args.command == "live":
+            return _live(client, args, model)
         elif args.command == "decide":
             print(json.dumps(client.decide(args.finding_id, args.decision, args.actor)))
         elif args.command in ("run", "resume"):
@@ -99,6 +107,29 @@ def _explain(client: LedgerClient, args: argparse.Namespace, model: RationaleMod
         print(f"model call failed; using template ({explanation.error})", file=sys.stderr)
     print(json.dumps({key: finding[key] for key in ("type", "accountCodes", "amountMinor", "currency")}
                      | {"rationale": explanation.text, "source": explanation.source}))
+    return 0
+
+
+def _live(client: LedgerClient, args: argparse.Namespace, model: RationaleModel | None = None) -> int:
+    # Imported here so the other commands do not need PyYAML.
+    import yaml
+
+    model = model if model is not None else model_from_env()
+    if model is None:
+        print("BEDROCK_MODEL_ID is not set", file=sys.stderr)
+        return 2
+    with open(args.cases) as handle:
+        cases = yaml.safe_load(handle)
+    report = live_report(_load_snapshot(client, args.file), cases, model)
+    with open(args.report, "w") as handle:
+        json.dump(report, handle, indent=2)
+        handle.write("\n")
+    faith = report["explanationFaithfulness"]
+    print(
+        f"modelId={report['modelId']} scannerRecall={report['scannerRecall']:.2f} "
+        f"cleanFalseFindings={report['cleanFalseFindings']} "
+        f"faithful={faith['passed']}/{faith['total']} guardrailPass={report['guardrailPass']:.2f}"
+    )
     return 0
 
 
