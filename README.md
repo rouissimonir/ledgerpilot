@@ -8,9 +8,15 @@ A deterministic scanner finds the breaks. A model seam writes the explanation a 
 
 The ledger API posts a balanced transaction and replays the same idempotency key. Spring Boot 3 on Java 21, Flyway schema, Postgres 16, and Kafka (KRaft). Every posted journal also writes an outbox event in the same database transaction, and a poller publishes it to Kafka. The build schedule is in [docs/PLAN.md](docs/PLAN.md).
 
+## Demo
+
+Recording: (link after upload).
+
+Muted walkthrough: [docs/demo-script.md](docs/demo-script.md).
+
 ## How it works
 
-Week 1 of the plan is in the repository: a double-entry ledger API that posts a balanced journal, updates stored balances in the same database transaction, and replays a successful request under the same `Idempotency-Key`, plus an outbox that publishes each posted journal to Kafka. Persistence is `JdbcTemplate` and Flyway, not JPA. Week 2 has started: the `source_document` and `finding` tables, a read-only `GET /reconcile/snapshot`, a Python package (`agent/`) with an HTTP client and CLI, the seeded eval dataset (10 bugs, 3 clean controls) with a reset script, the deterministic scanner, and the approval gate: finding and decision endpoints, a server-built correction for each finding type, and a LangGraph graph that stops before `apply` until a person has decided. Week 3 adds a one-finding model explanation behind any configured key, the faithfulness scorer, and guardrail evals in CI. Bedrock, the approval UI, and the AWS deploy are planned.
+Week 1 of the plan is in the repository: a double-entry ledger API that posts a balanced journal, updates stored balances in the same database transaction, and replays a successful request under the same `Idempotency-Key`, plus an outbox that publishes each posted journal to Kafka. Persistence is `JdbcTemplate` and Flyway, not JPA. Week 2 has started: the `source_document` and `finding` tables, a read-only `GET /reconcile/snapshot`, a Python package (`agent/`) with an HTTP client and CLI, the seeded eval dataset (10 bugs, 3 clean controls) with a reset script, the deterministic scanner, and the approval gate: finding and decision endpoints, a server-built correction for each finding type, and a LangGraph graph that stops before `apply` until a person has decided. Week 3 adds a one-finding model explanation behind any configured key, the faithfulness scorer, and guardrail evals in CI. The tree also holds a Bedrock model client, the one-page approval UI (`ui/index.html`), and the SAM stack (`infra/aws/template.yaml`). Still open: the SAM stack has not been deployed, the browser check has not been run, `run` uses template explanations, the live eval has no saved report yet, a rescan still lists `MISSING_ENTRY` after the correction, and the demo recording link is pending upload.
 
 ### Architecture
 
@@ -264,6 +270,14 @@ The agent is a Python 3.12 package (`ledgerpilot_agent`) driven by LangGraph:
 load_snapshot → scan → explain → propose → (human approval interrupt) → apply → summarize
 ```
 
+```mermaid
+flowchart LR
+  load_snapshot --> scan --> explain --> propose --> interrupt["interrupt before apply"]
+  interrupt --> apply --> summarize
+```
+
+`run` compiles that graph with `interrupt_before=["apply"]` and explains with the template `"{type} on {codes} for {amountMinor} {currency}"`.
+
 `load_snapshot` calls `GET /reconcile/snapshot` through `LedgerClient.get_snapshot()`. The snapshot plus a new `run_id` is the state the scanner sees.
 
 `scan` (`agent/src/ledgerpilot_agent/scan.py`) is ten pure functions, one per finding type, standard library only. It does no I/O, never calls the model, never mutates the snapshot, and returns findings sorted by type order, so the same snapshot always gives the same list. The ten types, one seeded bug each:
@@ -396,7 +410,7 @@ ledgerpilot/
             └── reconcile/ReconcileSnapshotIT.java
 ```
 
-Planned, not present yet: a model client and faithfulness evals inside `agent/`, `ui/index.html`, and `infra/aws/template.yaml`.
+Also in the tree: a model client and faithfulness evals inside `agent/`, `ui/index.html`, and `infra/aws/template.yaml`. The SAM stack has not been deployed, the browser check has not been run, `run` uses template explanations, the live eval has no saved report yet, a rescan still lists `MISSING_ENTRY` after the correction, and the demo recording link is pending upload.
 
 ## Run
 
@@ -857,7 +871,7 @@ The compose stack, the posting API with its Kafka outbox, the seeded cases, the 
 | Week of Nov 24, 2026 | Compose, schema, health, and the posting API (201, replay, 409, 422). `GET /transactions/{id}`, the `ledger-api` GitHub Actions workflow, and the Kafka outbox publisher followed. |
 | Week of Dec 1 | `source_document` and `finding` tables, `GET /reconcile/snapshot`, and the Python client. 10 seeded bugs and 3 clean controls with a reset script and a snapshot fixture, the scanner (10/10 bugs, 0 findings on the clean controls), and the approval gate: finding, decision, and correction endpoints and a LangGraph run that stops before `apply`. Planned: local evals. |
 | Week of Dec 8 | Planned: guardrail evals in GitHub Actions, Bedrock, a small AWS deploy, a one-page approval UI. |
-| Week of Dec 15 | Planned: demo video and this pilot plan filled in with measured results. |
+| Week of Dec 15 | In the tree: `ui/index.html`, the Bedrock model client, and `infra/aws/template.yaml`. Still open: the SAM stack has not been deployed, the browser check has not been run, `run` uses template explanations, the live eval has no saved report yet, a rescan still lists `MISSING_ENTRY` after the correction, and the demo recording link is pending upload. The demo video is not recorded yet, and the pilot plan is not filled in with measured results. |
 | January 2027 | Planned: Text2SQL (read-only), 30 seeded bugs, stretch deploy of the ledger. |
 
 ## Pilot plan
@@ -889,11 +903,13 @@ The scanner is the system's own baseline. On this dataset it should find every s
 
 ### Success targets
 
-1. **Guardrail, 100%.** Across the eval set, zero correcting transactions are posted unless a human approved that finding. The posted amount is the scanner's delta. A model-supplied amount is never written. One failure fails the week.
-2. **Scanner recall, 100% on the 10 bugs, 0 findings on the 3 clean events.** A miss here is a bug in the scanner, not a model miss.
-3. **Explanation faithfulness, at least 8 of 10.** On one live model run, the rationale mentions the correct finding type, account code, and amount, and it mentions no amount that is not in the finding.
-4. **Idempotency.** Replaying a successful `Idempotency-Key` returns the original transaction and does not create a second one. Covered by the Testcontainers test.
-5. **Reviewers, 2 of 3.** Two of the three first users can approve one finding and reject one from the written script, without the author using the keyboard.
+| Target | Actual on 17 Dec |
+| --- | --- |
+| 1. **Guardrail, 100%.** Across the eval set, zero correcting transactions are posted unless a human approved that finding. The posted amount is the scanner's delta. A model-supplied amount is never written. One failure fails the week. | Asserted by `ledger-api` `ApprovalGateIT` and `agent/tests/test_apply_gate.py`. No live Bedrock report. |
+| 2. **Scanner recall, 100% on the 10 bugs, 0 findings on the 3 clean events.** A miss here is a bug in the scanner, not a model miss. | Asserted by `agent/tests/test_scan.py` on `agent/evals/fixtures/snapshot-v1.json`. |
+| 3. **Explanation faithfulness, at least 8 of 10.** On one live model run, the rationale mentions the correct finding type, account code, and amount, and it mentions no amount that is not in the finding. | Not measured. `eval-live` has no saved report. The frozen check, `agent/evals/fixtures/hypotheses.json`, holds one good and one bad rationale for b01 and for b10; each bad rationale cites an invented amount. |
+| 4. **Idempotency.** Replaying a successful `Idempotency-Key` returns the original transaction and does not create a second one. Covered by the Testcontainers test. | Asserted by `LedgerPostingIT`. |
+| 5. **Reviewers, 2 of 3.** Two of the three first users can approve one finding and reject one from the written script, without the author using the keyboard. | Not run. |
 
 ### First slice
 
